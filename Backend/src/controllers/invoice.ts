@@ -3,7 +3,13 @@ import prisma from '../lib/prisma';
 import { ApiError } from '../middleware/errorHandler';
 import { CreateInvoiceRequestSchema, TreatmentSchema, validateOrThrow, type CreateInvoiceRequest, type TreatmentInput } from '../schemas/validation.schema';
 
-// Get next available invoice number for a patient
+// Get next available invoice number.
+// IMPORTANT: we check the GLOBAL max across all patients, not just this
+// patient, because the local SQLite schema enforces `invoice_number UNIQUE`
+// (globally). If we picked the next number per-patient, two different patients
+// could both be assigned e.g. 0401, and the local save would either overwrite
+// the wrong patient's row or trip the local UNIQUE constraint — surfacing to
+// the user as "duplicate invoice number, deleting it now".
 export const getNextInvoiceNumber = async (req: Request, res: Response) => {
   const { patientId } = req.query as { patientId?: number | string };
 
@@ -18,23 +24,26 @@ export const getNextInvoiceNumber = async (req: Request, res: Response) => {
       throw new ApiError(400, 'Invalid patientId', { code: 'INVALID_PATIENT_ID' });
     }
 
-    // Get the highest invoice number for THIS PATIENT
-    const lastInvoice = await tx.invoice.findFirst({
-      where: { patientId: resolvedPatientId },
+    // Get the highest numeric invoice number across ALL patients so the next
+    // number is guaranteed unique globally (and hence acceptable to the local
+    // SQLite `invoice_number UNIQUE` constraint).
+    const lastInvoices = await tx.invoice.findMany({
       orderBy: { invoiceNumber: 'desc' },
-      select: { invoiceNumber: true }
+      select: { invoiceNumber: true },
+      take: 200,
     });
 
     let maxNum = 0;
-    if (lastInvoice && lastInvoice.invoiceNumber) {
-      // Extract numeric part (handles formats like "0001", "0042", etc.)
-      const match = lastInvoice.invoiceNumber.match(/^\d+$/);
-      if (match) {
-        maxNum = parseInt(match[0], 10);
+    for (const inv of lastInvoices) {
+      if (!inv.invoiceNumber) continue;
+      const match = inv.invoiceNumber.match(/(\d+)$/);
+      if (match && match[1]) {
+        const n = parseInt(match[1], 10);
+        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
       }
     }
 
-    // Generate next number with padding (per patient)
+    // Generate next number with padding
     const nextNum = (maxNum + 1).toString().padStart(4, '0');
     return nextNum;
   });

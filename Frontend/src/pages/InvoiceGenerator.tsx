@@ -1,6 +1,6 @@
 import { useUI } from '@/context/UIContext';
 import { CustomSelect } from '@/components/ui/CustomSelect';
-import { useState, useEffect, useRef } from 'react';
+import { useState } from 'react';
 
 /* Components */
 import PageHeader from '@/components/layout/PageHeader';
@@ -28,6 +28,7 @@ const InvoiceGenerator = () => {
     invoiceDate, setInvoiceDate,
     paymentMethod, setPaymentMethod,
     amountPaid, setAmountPaid,
+    paymentStatus, setPaymentStatus,
     TransactionId, setTransactionId,
     notes, setNotes,
     invoiceNumber, setInvoiceNumber,
@@ -45,8 +46,6 @@ const InvoiceGenerator = () => {
   } = useInvoiceForm();
 
   const [isPartialMode, setIsPartialMode] = useState(false);
-  const [paymentStatus, setPaymentStatus] = useState<'paid' | 'unpaid' | 'partial'>('unpaid');
-  const userHasSelectedStatus = useRef(false);
 
   const subTotal = Number(
     treatments.reduce((sum: any, t: any) => sum + (Number(t.sessions || 0) * Number(t.amount || 0)), 0).toFixed(2)
@@ -54,17 +53,6 @@ const InvoiceGenerator = () => {
   const totalAmount = discountType === 'percentage'
     ? subTotal - (subTotal * (discount || 0)) / 100
     : subTotal - (discount || 0);
-
-  useEffect(() => {
-    if (userHasSelectedStatus.current) return;
-    if (amountPaid >= totalAmount && totalAmount > 0) {
-      setPaymentStatus('paid');
-    } else if (amountPaid > 0) {
-      setPaymentStatus('partial');
-    } else {
-      setPaymentStatus('unpaid');
-    }
-  }, [amountPaid, totalAmount]);
 
   // Clear partial mode if fully paid
   if (isPartialMode && amountPaid >= totalAmount && totalAmount > 0) {
@@ -220,7 +208,6 @@ const InvoiceGenerator = () => {
                     <CustomSelect
                       value={paymentStatus}
                       onChange={(val) => {
-                        userHasSelectedStatus.current = true;
                         const status = String(val) as 'paid' | 'unpaid' | 'partial';
                         setPaymentStatus(status);
                         if (status === 'paid') {

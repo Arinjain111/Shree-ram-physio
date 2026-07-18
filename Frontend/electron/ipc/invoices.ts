@@ -108,9 +108,54 @@ export function registerInvoiceHandlers() {
       // (e.g. user re-clicked Save & Print after canceling the print dialog,
       // or a previous save left a PENDING row), update it instead of creating
       // a duplicate that would later break the unique constraint on sync.
+      // IMPORTANT: filter by patientId too. The cloud schema allows the same
+      // invoiceNumber across different patients (@@unique([patientId, invoiceNumber])),
+      // and the local SQLite schema is globally unique, so dedup must pick the
+      // row that belongs to THIS patient only — otherwise patient B's save
+      // would overwrite patient A's invoice just because they happened to get
+      // the same auto-generated number.
       const existing = await prisma.invoice.findFirst({
-        where: { invoiceNumber: validatedData.invoiceNumber }
+        where: { invoiceNumber: validatedData.invoiceNumber, patientId: patient.id }
       });
+
+      // === Normalize paymentStatus + amountPaid ===
+      //
+      // The UI dropdown runs its handler at click time, but the "Step 2:
+      // payment status" section renders BEFORE "Step 3: treatments" — so
+      // when the user marks an invoice "paid" with no treatments entered
+      // yet, `setAmountPaid(totalAmount)` is called with totalAmount=0,
+      // and amountPaid stays 0 even after the user later adds treatments.
+      // The saved row then has `paymentStatus='paid'` but `amountPaid=0` —
+      // an impossible state that the billing tab downstream reclassifies
+      // to "partial, ₹0 paid", confusing the user.
+      //
+      // We re-derive a canonically-consistent (paymentStatus, amountPaid)
+      // pair here regardless of what the UI sent:
+      //   - paid      → amountPaid must equal total (set it if missing/0)
+      //   - unpaid    → amountPaid must be 0
+      //   - partial   → amountPaid must be in (0, total); if 0 or >= total,
+      //                 fall back to a sensible default (total/2 is wrong;
+      //                 instead demote status to unpaid if 0, or promote
+      //                 to paid if >= total)
+      //   - overdue   → treat like unpaid (no money received yet)
+      const userAmountPaid = Number(validatedData.amountPaid ?? 0);
+      const userStatus = validatedData.paymentStatus;
+      let paymentStatus: 'paid' | 'partial' | 'unpaid';
+      let amountPaid: number;
+
+      if (userStatus === 'paid' || (userAmountPaid > 0 && userAmountPaid >= totalAmount)) {
+        paymentStatus = 'paid';
+        amountPaid = totalAmount;
+      } else if (userStatus === 'unpaid' || userStatus === 'overdue' || userAmountPaid <= 0) {
+        paymentStatus = 'unpaid';
+        amountPaid = 0;
+      } else if (userStatus === 'partial' || userAmountPaid > 0) {
+        paymentStatus = 'partial';
+        amountPaid = Math.min(userAmountPaid, totalAmount);
+      } else {
+        paymentStatus = 'unpaid';
+        amountPaid = 0;
+      }
 
       const invoiceRow = {
         invoiceNumber: validatedData.invoiceNumber,
@@ -123,14 +168,30 @@ export function registerInvoiceHandlers() {
         total: totalAmount,
         discount: discountAmount,
         discountType: validatedData.discountType || 'amount',
-        paymentStatus: validatedData.amountPaid && validatedData.amountPaid >= totalAmount
-          ? 'paid'
-          : validatedData.amountPaid && validatedData.amountPaid > 0
-            ? 'partial'
-            : 'unpaid',
-        amountPaid: validatedData.amountPaid ?? 0,
+        paymentStatus,
+        amountPaid,
         syncStatus: 'PENDING'
       };
+
+      // Detect a cross-patient invoice-number collision BEFORE attempting the
+      // create. The local SQLite `invoice_number` UNIQUE constraint would
+      // otherwise throw a cryptic PrismaClientKnownRequestError; we instead
+      // return a clear message so the renderer can surface a friendly toast
+      // and the user can hit "Refresh" on the invoice-number field to pick
+      // the next free number.
+      if (!existing) {
+        const crossPatientClash = await prisma.invoice.findFirst({
+          where: { invoiceNumber: validatedData.invoiceNumber, patientId: { not: patient.id } },
+          select: { id: true, patientId: true }
+        });
+        if (crossPatientClash) {
+          return {
+            success: false,
+            error: `Invoice number ${validatedData.invoiceNumber} is already used by another patient. Please refresh the invoice number and try again.`,
+            code: 'DUPLICATE_INVOICE_NUMBER'
+          };
+        }
+      }
 
       const invoice = existing
         ? await prisma.invoice.update({ where: { id: existing.id }, data: invoiceRow })
@@ -343,6 +404,28 @@ export function registerInvoiceHandlers() {
         ? parseFloat(validatedData.discount) || 0
         : (validatedData.discount ?? 0);
 
+      // === Normalize paymentStatus + amountPaid ===
+      // (Same logic as save-invoice — see comment there. Ensures the saved
+      // row is internally consistent regardless of UI dropdown timing.)
+      const userAmountPaid = Number(validatedData.amountPaid ?? 0);
+      const userStatus = validatedData.paymentStatus;
+      let paymentStatus: 'paid' | 'partial' | 'unpaid';
+      let amountPaid: number;
+
+      if (userStatus === 'paid' || (userAmountPaid > 0 && userAmountPaid >= totalAmount)) {
+        paymentStatus = 'paid';
+        amountPaid = totalAmount;
+      } else if (userStatus === 'unpaid' || userStatus === 'overdue' || userAmountPaid <= 0) {
+        paymentStatus = 'unpaid';
+        amountPaid = 0;
+      } else if (userStatus === 'partial' || userAmountPaid > 0) {
+        paymentStatus = 'partial';
+        amountPaid = Math.min(userAmountPaid, totalAmount);
+      } else {
+        paymentStatus = 'unpaid';
+        amountPaid = 0;
+      }
+
       await prisma.$transaction(async (tx) => {
         // Update patient info (associated with this invoice)
         await tx.patient.update({
@@ -368,17 +451,13 @@ export function registerInvoiceHandlers() {
             notes: validatedData.notes || '',
             paymentMethod: validatedData.paymentMethod || 'Cash',
             TransactionId: validatedData.TransactionId || null,
-          total: totalAmount,
-          discount: discountAmount,
-          discountType: validatedData.discountType || 'amount',
-          paymentStatus: validatedData.amountPaid && validatedData.amountPaid >= totalAmount
-            ? 'paid'
-            : validatedData.amountPaid && validatedData.amountPaid > 0
-              ? 'partial'
-              : validatedData.paymentStatus || 'unpaid',
-          amountPaid: validatedData.amountPaid ?? 0,
-          syncStatus: 'PENDING',
-          lastSyncAt: null
+            total: totalAmount,
+            discount: discountAmount,
+            discountType: validatedData.discountType || 'amount',
+            paymentStatus,
+            amountPaid,
+            syncStatus: 'PENDING',
+            lastSyncAt: null
           }
         });
 
@@ -529,13 +608,20 @@ export function registerInvoiceHandlers() {
         logWarning('Invoice number', msg);
       }
 
-      // 2. Check Local Database - also per patient
+      // 2. Check Local Database - GLOBAL max invoice number.
+      // The local SQLite schema enforces `invoice_number UNIQUE` globally (not
+      // per-patient like the cloud's @@unique([patientId, invoiceNumber])).
+      // If we picked the next number per-patient we'd assign the same number
+      // (e.g. 0401) to two different patients, and either the local save
+      // handler's dedup-by-invoiceNumber would clobber the first patient's
+      // invoice, or sync would keep tripping over the local UNIQUE constraint.
+      // Always compute the next number from the GLOBAL max.
       if (!prisma) {
         throw new Error('Prisma not initialized');
       }
 
-      // Resolve a local patientId when we only have cloudId.
-      // Without this, local checks fall back to global max invoice number.
+      // patientId still resolves for the "backend" leg (the backend endpoint
+      // is per-patient) but it no longer gates the local query.
       let localPatientId: number | undefined = patientData?.id;
       if (!localPatientId && patientData?.cloudId) {
         const localPatient = await prisma.patient.findFirst({
@@ -544,31 +630,16 @@ export function registerInvoiceHandlers() {
         });
         localPatientId = localPatient?.id;
       }
+      void localPatientId; // resolved for completeness; local query is global
 
-      let lastInvoice;
-      if (localPatientId) {
-        // Get last invoice for this specific patient.
-        // Sort by the numeric tail of invoiceNumber so legacy non-padded
-        // rows ("401", "10000") don't out-sort padded rows ("1000", "10000").
-        // The trailing-digits regex keeps alphanumeric IDs (e.g. "INV-001")
-        // contributing their numeric portion without crashing.
-        const lastRows = await prisma.$queryRawUnsafe<{ invoice_number: string }[]>(
-          `SELECT invoice_number FROM invoices
-             WHERE patient_id = ?
-             ORDER BY CAST(invoice_number AS INTEGER) DESC
-             LIMIT 1`,
-          localPatientId
-        );
-        lastInvoice = lastRows[0] ? { invoiceNumber: lastRows[0].invoice_number } : null;
-      } else {
-        // Fallback: get highest invoice overall
-        const lastRows = await prisma.$queryRawUnsafe<{ invoice_number: string }[]>(
-          `SELECT invoice_number FROM invoices
-             ORDER BY CAST(invoice_number AS INTEGER) DESC
-             LIMIT 1`
-        );
-        lastInvoice = lastRows[0] ? { invoiceNumber: lastRows[0].invoice_number } : null;
-      }
+      // Get the highest invoice number across ALL patients so the next number
+      // is guaranteed unique locally (and hence won't clash on cloud either).
+      const lastRows = await prisma.$queryRawUnsafe<{ invoice_number: string }[]>(
+        `SELECT invoice_number FROM invoices
+           ORDER BY CAST(invoice_number AS INTEGER) DESC
+           LIMIT 1`
+      );
+      const lastInvoice = lastRows[0] ? { invoiceNumber: lastRows[0].invoice_number } : null;
 
       let localMax = 0;
       if (lastInvoice && lastInvoice.invoiceNumber) {
@@ -650,17 +721,41 @@ export function registerInvoiceHandlers() {
         orderBy: { createdAt: 'desc' },
       });
 
-      // Compute corrected payment status in-memory only (no DB writes during reads)
+      // Compute corrected payment status in-memory only (no DB writes during reads).
+      // Rules (defensive — never trust a stored `paid` flag that contradicts the
+      // amounts; that's how stale cloud data shows an invoice as "paid" with
+      // amount_paid=0):
+      //   1. amountDue > 0 AND date < today           -> overdue
+      //   2. amount_paid >= total AND total > 0      -> paid (the only true "paid")
+      //   3. amount_paid > 0                          -> partial (regardless of stored status)
+      //   4. amount_paid == 0 AND stored == 'paid'    -> partial (suspect — flag for review)
+      //                                                  (billing shows "Partial", not "Paid")
+      //   5. otherwise                               -> stored status if known, else unpaid
       const withCorrectedStatus = allInvoices.map(inv => {
         const amountDue = inv.total - inv.amountPaid;
         const isOverdue = amountDue > 0 && new Date(inv.date).toISOString().split('T')[0] < today;
-        const correctStatus = isOverdue
-          ? 'overdue'
-          : inv.amountPaid >= inv.total
-            ? 'paid'
-            : inv.amountPaid > 0
-              ? 'partial'
-              : 'unpaid';
+        const stored = ['paid', 'partial', 'unpaid'].includes(inv.paymentStatus)
+          ? (inv.paymentStatus as 'paid' | 'partial' | 'unpaid')
+          : null;
+        let correctStatus: 'overdue' | 'paid' | 'partial' | 'unpaid';
+        if (isOverdue) {
+          correctStatus = 'overdue';
+        } else if (inv.total > 0 && inv.amountPaid >= inv.total) {
+          // fully covered by amount received → paid
+          correctStatus = 'paid';
+        } else if (inv.amountPaid > 0) {
+          // some money in, but not full → partial
+          correctStatus = 'partial';
+        } else if (stored === 'paid') {
+          // Stored as paid but no money recorded — broken data cloud-sourced
+          // from somewhere. Treat as partial so the row keeps showing the
+          // "Record Payment" button and the user can reconcile.
+          correctStatus = 'partial';
+        } else if (stored === 'partial') {
+          correctStatus = 'partial';
+        } else {
+          correctStatus = 'unpaid';
+        }
         return { ...inv, paymentStatus: correctStatus };
       });
 
@@ -687,7 +782,7 @@ export function registerInvoiceHandlers() {
         success: true,
         totalOutstanding,
         overdueCount: overdueInvoices.length,
-        totalCollected: allInvoices.filter(i => i.paymentStatus === 'paid').reduce((s, i) => s + i.total, 0),
+        totalCollected: withCorrectedStatus.filter(i => i.paymentStatus === 'paid').reduce((s, i) => s + i.total, 0),
         overdueInvoices: formatted.filter(i => i.paymentStatus === 'overdue' || (i.paymentStatus !== 'paid' && new Date(i.date).toISOString().split('T')[0] < today)),
         invoices: formatted,
       };

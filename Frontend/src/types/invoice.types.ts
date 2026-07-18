@@ -33,4 +33,6 @@ export interface InvoiceData {
   discountType?: 'amount' | 'percentage';
   timestamp: string;
   diagnosis?: string;
+  paymentStatus?: 'paid' | 'partial' | 'unpaid' | 'overdue';
+  amountPaid?: number;
 }

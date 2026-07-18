@@ -40,6 +40,7 @@ export const useInvoiceForm = () => {
   const [paymentMethod, setPaymentMethod] = useState('Cash');
   const [TransactionId, setTransactionId] = useState('');
   const [amountPaid, setAmountPaid] = useState(0);
+  const [paymentStatus, setPaymentStatus] = useState<'paid' | 'partial' | 'unpaid'>('unpaid');
   const [notes, setNotes] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [invoiceNumberEdited, setInvoiceNumberEdited] = useState(false);
@@ -182,6 +183,10 @@ export const useInvoiceForm = () => {
             setPaymentMethod(inv.paymentMethod || 'Cash');
             setTransactionId(inv.TransactionId || '');
             setAmountPaid(inv.amountPaid ?? 0);
+            const invStatus = inv.paymentStatus as 'paid' | 'partial' | 'unpaid' | 'overdue' | undefined;
+            if (invStatus === 'paid' || invStatus === 'partial' || invStatus === 'unpaid') {
+              setPaymentStatus(invStatus);
+            }
             setDiscount(typeof inv.discount === 'string' ? Number(inv.discount) || 0 : (inv.discount ?? 0));
             setDiscountType((inv.discountType as 'amount' | 'percentage') || 'amount');
 
@@ -266,6 +271,7 @@ export const useInvoiceForm = () => {
     timestamp: new Date().toISOString(),
     diagnosis: diagnosis || undefined,
     amountPaid: amountPaid || 0,
+    paymentStatus,
   });
 
   // Debounce Preview
@@ -325,6 +331,10 @@ export const useInvoiceForm = () => {
     setInvoiceDate(new Date().toISOString().split('T')[0]);
     setDiscount(0);
     setDiscountType('amount');
+    setPaymentMethod('Cash');
+    setTransactionId('');
+    setAmountPaid(0);
+    setPaymentStatus('unpaid');
   };
 
   const handleSaveAndPDF = async () => {
@@ -343,9 +353,14 @@ export const useInvoiceForm = () => {
             await ipcRenderer.invoke('increment-diagnosis-frequency', validatedData.diagnosis.trim()).catch(() => {});
           }
 
-          // Push immediately to cloud; ignore failures so user can still print
-          await ipcRenderer.invoke('sync-now').catch(() => {});
-
+          // Refresh the local invoice list so the Database/Finances tabs see
+          // the freshly-saved row immediately. Sync will run in the background
+          // via the sync manager's interval / manual sync button — we do NOT
+          // kick off a sync here on purpose. Running sync inline after every
+          // save caused a race where the cloud had an orphaned invoice with
+          // the same number, the download phase's self-heal then deleted the
+          // just-saved PENDING local row, and the user saw the invoice
+          // "disappear" right after Save & Print.
           window.dispatchEvent(new CustomEvent('invoices-updated'));
 
           // Update State
@@ -378,6 +393,7 @@ export const useInvoiceForm = () => {
     paymentMethod, setPaymentMethod,
     TransactionId, setTransactionId,
     amountPaid, setAmountPaid,
+    paymentStatus, setPaymentStatus,
     notes, setNotes,
     invoiceNumber, setInvoiceNumber,
     invoiceNumberEdited, setInvoiceNumberEdited,
