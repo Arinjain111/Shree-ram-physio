@@ -13,15 +13,12 @@ export default defineConfig(async (): Promise<UserConfig> => {
     plugins: [
       react(),
       tailwindcss(),
-      visualizer({
-        // Filename output. Toggled via the ANALYZE env var so dev builds
-        // don't pay the visualizer cost. Open dist/stats.html in a browser.
+      process.env.ANALYZE ? visualizer({
         filename: 'dist/stats.html',
         gzipSize: true,
         brotliSize: true,
         template: 'treemap',
-        enabled: !!process.env.ANALYZE,
-      }) as PluginOption,
+      }) as PluginOption : null,
       electron([
         {
           entry: 'electron/main.ts',
@@ -60,8 +57,8 @@ export default defineConfig(async (): Promise<UserConfig> => {
       }
     },
     server: {
-      port: 8080,         // Dev server port used by Electron mainPrisma.ts
-      strictPort: true    // Fail fast if 8080 is taken instead of switching ports
+      port: 8080,
+      strictPort: true
     },
     base: './',
     build: {

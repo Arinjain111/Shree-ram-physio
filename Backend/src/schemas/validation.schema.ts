@@ -198,7 +198,11 @@ export const TreatmentSessionSyncSchema = z.object({
   cloudId: z.number().int().positive().nullish(),
   treatmentCloudId: z.number().int().positive().nullish(),
   treatmentId: z.number().int().positive(),
-  sessionNumber: z.number().int().min(1),
+  // sessionNumber = -1 is the sentinel for holiday/leave rows. Real session
+  // slots are positive integers. This keeps holidays on a separate counter
+  // so the cloud's dedup by (treatmentId, sessionNumber) cannot collide a
+  // holiday with a real session slot.
+  sessionNumber: z.number().int().min(-1),
   date: z.string().nullish(),
   attended: z.number().int().min(0).max(1).default(0),
   painBefore: z.number().int().min(0).max(10).nullish(),
@@ -207,6 +211,8 @@ export const TreatmentSessionSyncSchema = z.object({
   exercisesPerformed: z.string().max(2000).nullish(),
   progress: z.enum(['improving', 'stable', 'worsening']).nullish(),
   cancelled: z.number().int().min(0).max(1).default(0),
+  noShow: z.number().int().min(0).max(1).default(0),
+  isHoliday: z.number().int().min(0).max(1).default(0),
   rescheduledDate: z.string().nullish(),
   updatedAt: z.iso.datetime().optional(),
 });
@@ -298,6 +304,37 @@ export type PresetSyncRequest = z.infer<typeof PresetSyncRequestSchema>;
 // ============================================
 
 /**
+ * Treatment Session Response Schema
+ *
+ * Shape of a single treatment-session row sent down to the Electron
+ * client in `SyncResponseSchema.updates.treatmentSessions`. Previously
+ * the field was `z.array(z.any()).optional()` which let any payload
+ * (including malformed rows) flow through silently. v2.6.0 also adds
+ * `noShow` and `isHoliday` so the full attendance/holiday state of a
+ * session round-trips with explicit types.
+ */
+export const TreatmentSessionResponseSchema = z.object({
+  id: z.number().int(),
+  treatmentId: z.number().int(),
+  sessionNumber: z.number().int(),
+  date: z.union([z.iso.datetime(), z.null()]),
+  attended: z.number().int().min(0).max(1),
+  painBefore: z.number().int().min(0).max(10).nullable(),
+  painAfter: z.number().int().min(0).max(10).nullable(),
+  notes: z.string(),
+  exercisesPerformed: z.string(),
+  progress: z.string().nullable(),
+  cancelled: z.number().int().min(0).max(1),
+  noShow: z.number().int().min(0).max(1),
+  isHoliday: z.number().int().min(0).max(1),
+  rescheduledDate: z.union([z.iso.datetime(), z.null()]),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+
+export type TreatmentSessionResponse = z.infer<typeof TreatmentSessionResponseSchema>;
+
+/**
  * Sync Response Schema
  */
 export const SyncResponseSchema = z.object({
@@ -347,7 +384,7 @@ export const SyncResponseSchema = z.object({
     treatments: z.array(TreatmentSchema),
     inventoryItems: z.array(z.any()).optional(),
     inventoryTransactions: z.array(z.any()).optional(),
-    treatmentSessions: z.array(z.any()).optional(),
+    treatmentSessions: z.array(TreatmentSessionResponseSchema),
   }),
   conflicts: z.array(
     z.object({

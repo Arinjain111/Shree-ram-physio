@@ -183,7 +183,15 @@ const InvoiceGenerator = () => {
                       onChange={(newMethod) => {
                         const methodStr = String(newMethod);
                         setPaymentMethod(methodStr);
-                        if (TransactionId && methodStr !== 'UPI' && methodStr !== 'Card') {
+                        if (methodStr === 'UPI') {
+                          if (!TransactionId || TransactionId.trim() === '') {
+                            setTransactionId('UTR-');
+                          }
+                        } else if (methodStr === 'Card') {
+                          if (TransactionId === 'UTR-') {
+                            setTransactionId('');
+                          }
+                        } else if (TransactionId) {
                           setTransactionId('');
                           showToast('info', `Payment method changed to ${methodStr}. Transaction ID cleared.`);
                         }

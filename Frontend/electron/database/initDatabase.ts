@@ -275,6 +275,8 @@ export async function initializeDatabase(): Promise<void> {
                         exercises_performed TEXT NOT NULL DEFAULT '',
                         progress TEXT,
                         cancelled INTEGER NOT NULL DEFAULT 0,
+                        no_show INTEGER NOT NULL DEFAULT 0,
+                        is_holiday INTEGER NOT NULL DEFAULT 0,
                         rescheduled_date TEXT,
                         cloud_id INTEGER,
                         sync_status TEXT NOT NULL DEFAULT 'PENDING',
@@ -285,9 +287,30 @@ export async function initializeDatabase(): Promise<void> {
                       );
                       CREATE INDEX IF NOT EXISTS treatment_sessions_treatment_id_idx ON treatment_sessions(treatment_id);
                       CREATE INDEX IF NOT EXISTS treatment_sessions_sync_status_idx ON treatment_sessions(sync_status);
+                      CREATE INDEX IF NOT EXISTS treatment_sessions_date_idx ON treatment_sessions(date);
+                      CREATE INDEX IF NOT EXISTS treatment_sessions_no_show_idx ON treatment_sessions(no_show);
+                      CREATE INDEX IF NOT EXISTS treatment_sessions_is_holiday_idx ON treatment_sessions(is_holiday);
                     `);
                     logger.info('db', 'treatment_sessions table added');
                 }
+
+                // Schema evolution: add no_show + is_holiday columns to an existing
+                // treatment_sessions table. SQLite's ALTER TABLE ADD COLUMN is safe and
+                // idempotent if we guard it with a pragma check.
+                const sessionCols = db.prepare("PRAGMA table_info(treatment_sessions)").all() as any[];
+                const colNames = sessionCols.map(c => c.name);
+                if (!colNames.includes('no_show')) {
+                    logger.info('db', 'Migrating local DB: adding no_show column to treatment_sessions');
+                    db.exec('ALTER TABLE treatment_sessions ADD COLUMN no_show INTEGER NOT NULL DEFAULT 0;');
+                }
+                if (!colNames.includes('is_holiday')) {
+                    logger.info('db', 'Migrating local DB: adding is_holiday column to treatment_sessions');
+                    db.exec('ALTER TABLE treatment_sessions ADD COLUMN is_holiday INTEGER NOT NULL DEFAULT 0;');
+                }
+                // Indexes for new columns (idempotent).
+                db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_date_idx ON treatment_sessions(date);');
+                db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_no_show_idx ON treatment_sessions(no_show);');
+                db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_is_holiday_idx ON treatment_sessions(is_holiday);');
 
                 const hasExpenses = existingTables.some(t => t.name === 'expenses');
                 if (!hasExpenses) {
@@ -513,6 +536,8 @@ export async function initializeDatabase(): Promise<void> {
             exercises_performed TEXT NOT NULL DEFAULT '',
             progress TEXT,
             cancelled INTEGER NOT NULL DEFAULT 0,
+            no_show INTEGER NOT NULL DEFAULT 0,
+            is_holiday INTEGER NOT NULL DEFAULT 0,
             rescheduled_date TEXT,
             cloud_id INTEGER,
             sync_status TEXT NOT NULL DEFAULT 'PENDING',
@@ -524,6 +549,9 @@ export async function initializeDatabase(): Promise<void> {
         `);
         db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_treatment_id_idx ON treatment_sessions(treatment_id);');
         db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_sync_status_idx ON treatment_sessions(sync_status);');
+        db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_date_idx ON treatment_sessions(date);');
+        db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_no_show_idx ON treatment_sessions(no_show);');
+        db.exec('CREATE INDEX IF NOT EXISTS treatment_sessions_is_holiday_idx ON treatment_sessions(is_holiday);');
 
         // Create expenses table
         db.exec(`

@@ -35,6 +35,8 @@ export interface TreatmentSession {
   exercisesPerformed: string;
   progress: string | null;
   cancelled: number;
+  noShow: number;
+  isHoliday: number;
   rescheduledDate: string | null;
   syncStatus?: string;
   cloudId?: number | null;
@@ -49,7 +51,11 @@ export interface TreatmentSessionSummary {
   totalSessions: number;
   attendedCount: number;
   cancelledCount: number;
+  noShowCount: number;
+  holidayCount: number;
   pendingCount: number;
+  startDate: string | null;
+  endDate: string | null;
   sessions: TreatmentSession[];
 }
 

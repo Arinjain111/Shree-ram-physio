@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useUI } from '@/context/UIContext';
 import { useLogger } from '@/utils/logger';
 import type { DatabaseInvoice } from '@/types/database.types';
+import type { TreatmentSessionSummary } from '@/types/database.types';
 import { InvoiceHistoryCard } from './InvoiceHistoryCard';
 import { TreatmentSessionPanel } from './TreatmentSessionPanel';
 import { ipcRenderer } from '@/lib/ipc';
@@ -21,6 +22,42 @@ export const PatientDetailPane = ({ invoices, onPrintInvoice }: PatientDetailPan
   const [isDeleting, setIsDeleting] = useState(false);
   const deleteRef = useRef<HTMLDivElement>(null);
   const log = useLogger();
+
+  // === Session stats for the patient header ===
+  // Same computation as PatientDetailModal — kept separate since pane/modal
+  // don't share state and only one is mounted at a time anyway.
+  const [sessionStats, setSessionStats] = useState<{
+    attendanceRate: number;
+    lastAttended: string | null;
+    nextSession: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!invoices || invoices.length === 0 || !invoices[0].patient?.id) {
+      setSessionStats(null);
+      return;
+    }
+    (async () => {
+      const res = await ipcRenderer.invoke('get-patient-sessions-summary', invoices[0].patient.id);
+      if (!res.success) { setSessionStats(null); return; }
+      const treatments: TreatmentSessionSummary[] = res.treatments || [];
+      let attended = 0, noShow = 0;
+      let lastAttended: string | null = null;
+      let nextSession: string | null = null;
+      for (const t of treatments) {
+        attended += t.attendedCount;
+        noShow += t.noShowCount;
+        for (const s of t.sessions) {
+          if (s.attended === 1 && s.date && (!lastAttended || s.date > lastAttended)) lastAttended = s.date;
+          if (s.attended === 0 && s.cancelled === 0 && s.noShow === 0 && s.isHoliday === 0 && s.date) {
+            if (!nextSession || s.date < nextSession) nextSession = s.date;
+          }
+        }
+      }
+      const attendanceRate = (attended + noShow) > 0 ? Math.round((attended / (attended + noShow)) * 100) : 0;
+      setSessionStats({ attendanceRate, lastAttended, nextSession });
+    })();
+  }, [invoices]);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -53,7 +90,15 @@ export const PatientDetailPane = ({ invoices, onPrintInvoice }: PatientDetailPan
   const latest = sortedInvoices[0];
   const patient = latest.patient;
   
-  const totalPaid = sortedInvoices.reduce((sum, inv) => sum + (inv.total || 0), 0);
+  // === Lifetime payments ===
+  //
+  // Mirror of the PatientDetailModal fix: show "Paid" when amountPaid exists
+  // (post-fix invoices), fall back to "Billed" for legacy invoices without
+  // amountPaid. Display a small "Outstanding" chip for partial balances.
+  const totalBilled = sortedInvoices.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
+  const totalPaid = sortedInvoices.reduce((sum, inv) => sum + (Number(inv.amountPaid ?? 0) || 0), 0);
+  const anyPartialInvoices = sortedInvoices.some(inv => typeof inv.amountPaid === 'number');
+  const outstanding = totalBilled - totalPaid;
   const hasCloudData = !!patient.cloudId;
 
   const handleDelete = (target: 'local' | 'cloud' | 'both') => {
@@ -129,6 +174,12 @@ export const PatientDetailPane = ({ invoices, onPrintInvoice }: PatientDetailPan
                       <span className="text-slate-800 font-mono">{patient.uhid}</span>
                     </div>
                   )}
+                  {sessionStats?.lastAttended && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-slate-400">Last visit:</span>
+                      <span className="text-slate-800">{sessionStats.lastAttended}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -137,9 +188,32 @@ export const PatientDetailPane = ({ invoices, onPrintInvoice }: PatientDetailPan
             <div className="flex flex-col items-end gap-4">
                 <div className="flex items-center gap-4">
                     <div className="text-right">
-                        <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">Total Lifetime Value</div>
+                        <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">
+                          {anyPartialInvoices ? 'Total Paid' : 'Total Lifetime Value'}
+                        </div>
                         <div className="text-xl font-bold text-emerald-600">₹{totalPaid.toLocaleString()}</div>
+                        {anyPartialInvoices && outstanding > 0 && (
+                          <div className="text-[10px] font-bold text-amber-600 uppercase tracking-wider mt-0.5" title="Billed minus paid">
+                            Outstanding: ₹{outstanding.toLocaleString()}
+                          </div>
+                        )}
                     </div>
+                    {sessionStats && (
+                      <div className="text-right pl-4 border-l border-slate-200" title={`Attended / (attended + no-show)${sessionStats.lastAttended ? `\nLast visit: ${sessionStats.lastAttended}` : ''}${sessionStats.nextSession ? `\nNext session: ${sessionStats.nextSession}` : ''}`}>
+                        <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">Attendance</div>
+                        <div
+                          className="text-xl font-bold"
+                          style={{ color: sessionStats.attendanceRate >= 75 ? '#0d9488' : sessionStats.attendanceRate >= 50 ? '#d97706' : '#e11d48' }}
+                        >
+                          {sessionStats.attendanceRate}%
+                        </div>
+                        {sessionStats.nextSession && (
+                          <div className="text-[10px] font-bold text-teal-600 uppercase tracking-wider mt-0.5">
+                            Next: {sessionStats.nextSession}
+                          </div>
+                        )}
+                      </div>
+                    )}
                 </div>
 
                 {/* Delete Dropdown */}
@@ -170,7 +244,7 @@ export const PatientDetailPane = ({ invoices, onPrintInvoice }: PatientDetailPan
           <div className="flex gap-1 max-w-4xl mx-auto">
             {([
               { key: 'history' as TabKey, label: 'Invoice History' },
-              { key: 'sessions' as TabKey, label: 'Sessions' },
+              { key: 'sessions' as TabKey, label: 'Treatment Sessions' },
             ]).map(tab => (
               <button
                 key={tab.key}

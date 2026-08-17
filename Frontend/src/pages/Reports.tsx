@@ -8,6 +8,18 @@ import {
   subDays, startOfMonth, endOfMonth, format, isValid,
   eachDayOfInterval, eachWeekOfInterval, eachMonthOfInterval, startOfWeek, endOfWeek
 } from 'date-fns';
+import {
+  CheckCircleIcon,
+  ExclamationCircleIcon,
+  HeartIcon,
+  UserGroupIcon,
+  CalendarDaysIcon,
+  ArrowTrendingUpIcon,
+  BanknotesIcon,
+  ArrowDownRightIcon,
+  ArrowUpRightIcon,
+  SparklesIcon
+} from '@heroicons/react/24/outline';
 import { useUI } from '@/context/UIContext';
 import PageHeader from '@/components/layout/PageHeader';
 import type { DatabaseInvoice } from '@/types/database.types';
@@ -29,6 +41,17 @@ export default function Reports() {
   const [startDate, setStartDate] = useState(subDays(new Date(), 30));
   const [endDate, setEndDate] = useState(new Date());
 
+  // === Session analytics ===
+  interface SessionDaily { date: string; attended: number; noShow: number; cancelled: number; pending: number; }
+  interface SessionAnalytics {
+    attended: number; noShow: number; cancelled: number; pending: number; totalBooked: number;
+    attendanceRate: number; completionRate: number; noShowRate: number; cancellationRate: number;
+    avgPainRelief: number; treatmentCompletionRate: number;
+    completedTreatments: number; activeTreatments: number;
+  }
+  const [sessionDaily, setSessionDaily] = useState<SessionDaily[]>([]);
+  const [sessionAnalytics, setSessionAnalytics] = useState<SessionAnalytics | null>(null);
+
   useEffect(() => {
     (async () => {
       try {
@@ -43,6 +66,32 @@ export default function Reports() {
       finally { setLoading(false); }
     })();
   }, []);
+
+  // Fetch session analytics whenever the date range changes. Kept separate
+  // from the invoice/transaction load because (a) it depends on the same
+  // startDate/endDate state which the user can mutate via presets, and (b)
+  // session data tends to be larger so it would bloat the initial paint.
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await ipcRenderer.invoke(
+          'get-session-analytics',
+          format(startDate, 'yyyy-MM-dd'),
+          format(endDate, 'yyyy-MM-dd')
+        );
+        if (res.success) {
+          setSessionAnalytics(res.analytics.totals);
+          setSessionDaily(res.analytics.daily);
+        } else {
+          setSessionAnalytics(null);
+          setSessionDaily([]);
+        }
+      } catch {
+        setSessionAnalytics(null);
+        setSessionDaily([]);
+      }
+    })();
+  }, [startDate, endDate]);
 
   const handlePreset = (p: DatePreset) => {
     setPreset(p);
@@ -240,6 +289,23 @@ export default function Reports() {
   const exportCSV = () => {
     const headers = ['Week', 'Revenue', 'Expenses', 'Profit', 'Patients', 'Invoices'];
     const rows = weeklySummary.map(w => [w.week, w.revenue.toFixed(2), w.expenses.toFixed(2), w.profit.toFixed(2), String(w.patients), String(w.invoices)]);
+
+    // Append a session-analytics summary block at the bottom so the
+    // exported CSV is self-contained for non-finance stakeholders too.
+    if (sessionAnalytics) {
+      rows.push([] as any);
+      rows.push(['Session Analytics', '', '', '', '', ''] as any);
+      rows.push(['Attended', String(sessionAnalytics.attended), '', '', '', ''] as any);
+      rows.push(['No-shows', String(sessionAnalytics.noShow), '', '', '', ''] as any);
+      rows.push(['Cancelled', String(sessionAnalytics.cancelled), '', '', '', ''] as any);
+      rows.push(['Pending', String(sessionAnalytics.pending), '', '', '', ''] as any);
+      rows.push(['Attendance Rate %', String(sessionAnalytics.attendanceRate), '', '', '', ''] as any);
+      rows.push(['Completion Rate %', String(sessionAnalytics.completionRate), '', '', '', ''] as any);
+      rows.push(['No-show Rate %', String(sessionAnalytics.noShowRate), '', '', '', ''] as any);
+      rows.push(['Avg Pain Relief', String(sessionAnalytics.avgPainRelief), '', '', '', ''] as any);
+      rows.push(['Treatments Completed', `${sessionAnalytics.completedTreatments}/${sessionAnalytics.activeTreatments}`, '', '', '', ''] as any);
+    }
+
     const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
@@ -284,17 +350,25 @@ export default function Reports() {
         {/* Summary Cards */}
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
           {[
-            { label: 'Total Revenue', value: `₹${summary.revenue.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'text-emerald-600' },
-            { label: 'Total Expenses', value: `₹${summary.expenses.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'text-rose-600' },
-            { label: 'Net Profit', value: `₹${summary.profit.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: summary.profit >= 0 ? 'text-indigo-600' : 'text-red-600' },
-            { label: 'Total Patients', value: String(summary.patients), color: 'text-slate-700' },
-            { label: 'Avg / Patient', value: `₹${summary.avgPerPatient.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'text-teal-600' },
-          ].map(c => (
-            <div key={c.label} className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 text-center">
-              <p className="text-xs font-semibold text-slate-500 uppercase mb-1">{c.label}</p>
-              <p className={`text-xl font-semibold ${c.color}`}>{c.value}</p>
-            </div>
-          ))}
+            { label: 'Total Revenue', value: `₹${summary.revenue.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'text-emerald-700', bg: 'bg-emerald-50 text-emerald-600 border-emerald-100', icon: BanknotesIcon },
+            { label: 'Total Expenses', value: `₹${summary.expenses.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'text-rose-700', bg: 'bg-rose-50 text-rose-600 border-rose-100', icon: ArrowDownRightIcon },
+            { label: 'Net Profit', value: `₹${summary.profit.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: summary.profit >= 0 ? 'text-indigo-700' : 'text-rose-700', bg: summary.profit >= 0 ? 'bg-indigo-50 text-indigo-600 border-indigo-100' : 'bg-rose-50 text-rose-600 border-rose-100', icon: ArrowUpRightIcon },
+            { label: 'Total Patients', value: String(summary.patients), color: 'text-slate-800', bg: 'bg-slate-50 text-slate-600 border-slate-200/80', icon: UserGroupIcon },
+            { label: 'Avg / Patient', value: `₹${summary.avgPerPatient.toLocaleString(undefined, { maximumFractionDigits: 0 })}`, color: 'text-teal-700', bg: 'bg-teal-50 text-teal-600 border-teal-100', icon: SparklesIcon },
+          ].map(c => {
+            const Icon = c.icon;
+            return (
+              <div key={c.label} className="bg-white rounded-3xl shadow-sm border border-slate-200/90 p-5 flex flex-col justify-between space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">{c.label}</p>
+                  <div className={`w-8 h-8 rounded-xl ${c.bg} border flex items-center justify-center`}>
+                    <Icon className="w-4 h-4" />
+                  </div>
+                </div>
+                <p className={`text-2xl font-extrabold ${c.color}`}>{c.value}</p>
+              </div>
+            );
+          })}
         </div>
 
         {/* Charts Grid */}
@@ -457,25 +531,269 @@ export default function Reports() {
           </div>
         </div>
 
+        {/* Session Analytics Hub */}
+        {sessionAnalytics && (
+          <div className="space-y-5 pt-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-teal-50 border border-teal-100 flex items-center justify-center text-teal-600 shadow-2xs">
+                  <SparklesIcon className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                    Session & Clinical Intelligence
+                    <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-100">
+                      Live Clinical Data
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    {sessionAnalytics.totalBooked} total session appointments across {sessionAnalytics.activeTreatments} active treatment plans
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Core Clinical KPI Cards (4 Executive Cards) */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* Card 1: Attendance Rate */}
+              <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Attendance Rate</span>
+                  <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                    <CheckCircleIcon className="w-4 h-4" />
+                  </div>
+                </div>
+                <div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-3xl font-extrabold text-slate-900">{sessionAnalytics.attendanceRate}%</span>
+                    <span className="text-xs font-semibold text-emerald-600">
+                      {sessionAnalytics.attended} / {sessionAnalytics.totalBooked || 0} Attended
+                    </span>
+                  </div>
+                  {/* Visual Segmented Bar */}
+                  <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden flex mt-3 gap-0.5">
+                    <div 
+                      className="bg-emerald-500 transition-all" 
+                      style={{ width: `${sessionAnalytics.totalBooked > 0 ? (sessionAnalytics.attended / sessionAnalytics.totalBooked) * 100 : 0}%` }}
+                      title={`Attended: ${sessionAnalytics.attended}`}
+                    />
+                    <div 
+                      className="bg-amber-400 transition-all" 
+                      style={{ width: `${sessionAnalytics.totalBooked > 0 ? (sessionAnalytics.pending / sessionAnalytics.totalBooked) * 100 : 0}%` }}
+                      title={`Pending: ${sessionAnalytics.pending}`}
+                    />
+                    <div 
+                      className="bg-orange-500 transition-all" 
+                      style={{ width: `${sessionAnalytics.totalBooked > 0 ? (sessionAnalytics.noShow / sessionAnalytics.totalBooked) * 100 : 0}%` }}
+                      title={`No-show: ${sessionAnalytics.noShow}`}
+                    />
+                    <div 
+                      className="bg-rose-500 transition-all" 
+                      style={{ width: `${sessionAnalytics.totalBooked > 0 ? (sessionAnalytics.cancelled / sessionAnalytics.totalBooked) * 100 : 0}%` }}
+                      title={`Cancelled: ${sessionAnalytics.cancelled}`}
+                    />
+                  </div>
+                </div>
+                {/* Breakdown Mini Pills */}
+                <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px] font-medium border-t border-slate-100">
+                  <span className="text-emerald-700 bg-emerald-50/70 px-2 py-0.5 rounded-lg flex items-center justify-between">
+                    <span>🟢 Attended</span>
+                    <span className="font-bold">{sessionAnalytics.attended}</span>
+                  </span>
+                  <span className="text-amber-700 bg-amber-50/70 px-2 py-0.5 rounded-lg flex items-center justify-between">
+                    <span>🟡 Pending</span>
+                    <span className="font-bold">{sessionAnalytics.pending}</span>
+                  </span>
+                </div>
+              </div>
+
+              {/* Card 2: Average Pain Relief (VAS) */}
+              <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Clinical Efficacy</span>
+                  <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                    <HeartIcon className="w-4 h-4" />
+                  </div>
+                </div>
+                <div>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-3xl font-extrabold text-indigo-600">{sessionAnalytics.avgPainRelief.toFixed(1)}</span>
+                    <span className="text-sm font-bold text-slate-400">/ 10 VAS</span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">Average patient pain reduction</p>
+                </div>
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+                  <span className="text-slate-500">Treatment Impact</span>
+                  <span className="font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-lg">
+                    {sessionAnalytics.avgPainRelief >= 3 ? 'High Relief' : sessionAnalytics.avgPainRelief > 0 ? 'Moderate Relief' : 'Baseline'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Card 3: Treatment Package Completion */}
+              <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Plan Completion</span>
+                  <div className="w-8 h-8 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
+                    <ArrowTrendingUpIcon className="w-4 h-4" />
+                  </div>
+                </div>
+                <div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-3xl font-extrabold text-slate-900">
+                      {sessionAnalytics.treatmentCompletionRate}%
+                    </span>
+                    <span className="text-xs font-semibold text-slate-500">
+                      {sessionAnalytics.completedTreatments} / {sessionAnalytics.activeTreatments} Completed
+                    </span>
+                  </div>
+                  <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden mt-3">
+                    <div 
+                      className="bg-teal-500 h-full rounded-full transition-all"
+                      style={{ width: `${Math.min(100, sessionAnalytics.treatmentCompletionRate)}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+                  <span className="text-slate-500">Active Care Plans</span>
+                  <span className="font-bold text-slate-800">{sessionAnalytics.activeTreatments} Patients</span>
+                </div>
+              </div>
+
+              {/* Card 4: Retention & No-Show Benchmark */}
+              <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">No-Show & Drop-off</span>
+                  <div className="w-8 h-8 rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center">
+                    <ExclamationCircleIcon className="w-4 h-4" />
+                  </div>
+                </div>
+                <div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-3xl font-extrabold text-orange-600">{sessionAnalytics.noShowRate}%</span>
+                    <span className="text-xs font-semibold text-slate-500">No-show Rate</span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    {sessionAnalytics.noShow} missed appointments
+                  </p>
+                </div>
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
+                  <span className="text-slate-500">Cancellation Rate</span>
+                  <span className="font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-lg">
+                    {sessionAnalytics.cancellationRate}% ({sessionAnalytics.cancelled})
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Daily Session Activity Chart Card */}
+            <div className="bg-white rounded-3xl shadow-sm border border-slate-200 p-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 mb-4 gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Daily Session Breakdown</h3>
+                  <p className="text-xs text-slate-500">Attended, no-show, cancelled, and pending sessions by date</p>
+                </div>
+                <div className="flex items-center gap-3 text-xs font-semibold text-slate-600 flex-wrap">
+                  <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Attended</span>
+                  <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-amber-400" /> Pending</span>
+                  <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-orange-500" /> No-show</span>
+                  <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-rose-500" /> Cancelled</span>
+                </div>
+              </div>
+
+              <div className="h-72">
+                {sessionDaily.length > 0 && sessionDaily.some(d => (d.attended + d.noShow + d.cancelled + d.pending) > 0) ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={sessionDaily} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="4 4" vertical={false} stroke="#f1f5f9" />
+                      <XAxis
+                        dataKey="date"
+                        tickFormatter={(v: string) => format(new Date(v), 'MMM dd')}
+                        tick={{ fill: '#94a3b8', fontSize: 11, fontWeight: 500 }}
+                        axisLine={false}
+                        tickLine={false}
+                        dy={10}
+                      />
+                      <YAxis allowDecimals={false} tick={{ fill: '#94a3b8', fontSize: 11, fontWeight: 500 }} axisLine={false} tickLine={false} dx={-10} />
+                      <RechartsTooltip
+                        cursor={{ fill: '#f8fafc' }}
+                        contentStyle={{ borderRadius: 16, border: '1px solid #e2e8f0', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.05)', fontWeight: 500 }}
+                        labelFormatter={(v: any) => format(new Date(v), 'MMM dd, yyyy')}
+                      />
+                      <Bar dataKey="attended" stackId="a" fill="#10b981" name="Attended" radius={[0, 0, 0, 0]} maxBarSize={28} />
+                      <Bar dataKey="pending" stackId="a" fill="#fbbf24" name="Pending" radius={[0, 0, 0, 0]} maxBarSize={28} />
+                      <Bar dataKey="noShow" stackId="a" fill="#f97316" name="No-show" radius={[0, 0, 0, 0]} maxBarSize={28} />
+                      <Bar dataKey="cancelled" stackId="a" fill="#f43f5e" name="Cancelled" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <div className="flex flex-col items-center justify-center h-full text-center p-6">
+                    <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mb-3">
+                      <CalendarDaysIcon className="w-6 h-6" />
+                    </div>
+                    <p className="text-sm font-bold text-slate-700">No Session Activity</p>
+                    <p className="text-xs text-slate-400 max-w-xs mt-1">
+                      No treatment sessions or attendance records were scheduled in this date range.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Weekly Summary Table */}
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-100"><h3 className="font-semibold text-slate-800">Weekly Summary</h3></div>
+        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <h3 className="font-bold text-slate-800 text-base">Weekly Financial & Patient Summary</h3>
+              <p className="text-xs text-slate-500">Breakdown of clinic revenue, operational expenses, and patient visits</p>
+            </div>
+            <span className="text-xs font-semibold px-3 py-1 bg-slate-100 text-slate-600 rounded-full">
+              {weeklySummary.length} Weeks
+            </span>
+          </div>
           <div className="overflow-x-auto">
-            <table className="w-full">
-              <thead><tr className="border-b border-slate-100 bg-slate-50/50">{['Week', 'Revenue', 'Expenses', 'Profit', 'Patients', 'Invoices'].map(h => <th key={h} className="text-left px-6 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>)}</tr></thead>
-              <tbody>
-                {weeklySummary.length === 0 ? <tr><td colSpan={6} className="text-center py-12 text-slate-400">No data for selected period</td></tr> :
+            <table className="w-full text-left">
+              <thead>
+                <tr className="border-b border-slate-100 bg-slate-50/80 text-[11px] font-extrabold text-slate-500 uppercase tracking-wider">
+                  <th className="px-6 py-3.5">Week Range</th>
+                  <th className="px-6 py-3.5">Revenue</th>
+                  <th className="px-6 py-3.5">Expenses</th>
+                  <th className="px-6 py-3.5">Net Profit</th>
+                  <th className="px-6 py-3.5 text-center">Patients</th>
+                  <th className="px-6 py-3.5 text-center">Invoices</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {weeklySummary.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="text-center py-12 text-slate-400 text-sm">
+                      No data recorded for the selected period
+                    </td>
+                  </tr>
+                ) : (
                   weeklySummary.map(w => (
-                    <tr key={w.week} className="border-b border-slate-50 hover:bg-slate-50/50">
-                      <td className="px-6 py-4 text-sm font-medium text-slate-800">{w.week}</td>
-                      <td className="px-6 py-4 text-sm text-emerald-600">₹{w.revenue.toLocaleString(undefined, { maximumFractionDigits: 0 })}</td>
-                      <td className="px-6 py-4 text-sm text-rose-600">₹{w.expenses.toLocaleString(undefined, { maximumFractionDigits: 0 })}</td>
-                      <td className={`px-6 py-4 text-sm font-medium ${w.profit >= 0 ? 'text-slate-800' : 'text-red-600'}`}>₹{w.profit.toLocaleString(undefined, { maximumFractionDigits: 0 })}</td>
-                      <td className="px-6 py-4 text-sm text-slate-600">{w.patients}</td>
-                      <td className="px-6 py-4 text-sm text-slate-600">{w.invoices}</td>
+                    <tr key={w.week} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="px-6 py-4 text-sm font-bold text-slate-800">{w.week}</td>
+                      <td className="px-6 py-4 text-sm font-bold text-emerald-600">
+                        ₹{w.revenue.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                      </td>
+                      <td className="px-6 py-4 text-sm font-medium text-rose-600">
+                        ₹{w.expenses.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                      </td>
+                      <td className="px-6 py-4 text-sm font-bold">
+                        <span className={`px-2.5 py-1 rounded-xl text-xs font-bold ${
+                          w.profit >= 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60' : 'bg-rose-50 text-rose-700 border border-rose-200/60'
+                        }`}>
+                          {w.profit >= 0 ? '+' : ''}₹{w.profit.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                        </span>
+                      </td>
+                      <td className="px-6 py-4 text-sm text-slate-700 text-center font-medium">{w.patients}</td>
+                      <td className="px-6 py-4 text-sm text-slate-700 text-center font-medium">{w.invoices}</td>
                     </tr>
                   ))
-                }
+                )}
               </tbody>
             </table>
           </div>

@@ -8,6 +8,9 @@ import ExercisesAutocomplete from './ExercisesAutocomplete';
 interface SessionLogModalProps {
   session: TreatmentSession;
   treatmentName: string;
+  /** When provided the date picker is constrained to [minDate, maxDate]. */
+  minDate?: string | null;
+  maxDate?: string | null;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -39,6 +42,10 @@ const PainScale = ({ value, onChange, label }: { value: number | null; onChange:
           );
         })}
       </div>
+      <div className="mt-1 flex justify-between text-[10px] text-slate-400 font-medium px-0.5">
+        <span>0 = no pain</span>
+        <span>10 = worst imaginable</span>
+      </div>
       {value !== null && (
         <p className="mt-1.5 text-[11px] text-slate-400 font-medium">
           {value === 0 ? 'No pain' : value <= 3 ? 'Mild pain' : value <= 5 ? 'Moderate pain' : value <= 7 ? 'Severe pain' : 'Very severe / worst'}
@@ -48,9 +55,10 @@ const PainScale = ({ value, onChange, label }: { value: number | null; onChange:
   );
 };
 
-export const SessionLogModal = ({ session, treatmentName, onClose, onSaved }: SessionLogModalProps) => {
+export const SessionLogModal = ({ session, treatmentName, minDate, maxDate, onClose, onSaved }: SessionLogModalProps) => {
   const { showToast, showModal } = useUI();
   const [attended, setAttended] = useState<number>(session.attended);
+  const [noShow, setNoShow] = useState<number>(session.noShow ?? 0);
   const [painBefore, setPainBefore] = useState<number | null>(session.painBefore);
   const [painAfter, setPainAfter] = useState<number | null>(session.painAfter);
   const [exercisesPerformed, setExercisesPerformed] = useState(session.exercisesPerformed || '');
@@ -61,17 +69,34 @@ export const SessionLogModal = ({ session, treatmentName, onClose, onSaved }: Se
   const [sessionDate, setSessionDate] = useState<string | null>(session.date || new Date().toISOString().split('T')[0]);
   const [saving, setSaving] = useState(false);
 
+  // Status is a 4-way mutually exclusive state: attended | cancelled | noShow | pending.
+  // The IPC layer normalizes again on write, but we keep the UI in sync here
+  // so the user always sees what they last picked.
+  const setStatus = (status: 'attended' | 'cancelled' | 'noShow' | 'pending') => {
+    if (status === 'attended') { setAttended(1); setCancelled(0); setNoShow(0); }
+    else if (status === 'cancelled') { setAttended(0); setCancelled(1); setNoShow(0); }
+    else if (status === 'noShow') { setAttended(0); setCancelled(0); setNoShow(1); }
+    else { setAttended(0); setCancelled(0); setNoShow(0); }
+  };
+
+  const currentStatus: 'attended' | 'cancelled' | 'noShow' | 'pending' =
+    attended === 1 ? 'attended'
+    : cancelled === 1 ? 'cancelled'
+    : noShow === 1 ? 'noShow'
+    : 'pending';
+
   const handleSave = async () => {
     setSaving(true);
     try {
       const result = await ipcRenderer.invoke('update-treatment-session', session.id, {
-        attended: cancelled === 1 ? 0 : attended,
+        attended: cancelled === 1 || noShow === 1 ? 0 : attended,
         painBefore: attended === 1 ? painBefore : null,
         painAfter: attended === 1 ? painAfter : null,
         exercisesPerformed: attended === 1 ? exercisesPerformed : '',
         notes,
         progress: progress || null,
         cancelled,
+        noShow,
         rescheduledDate: cancelled === 1 ? rescheduledDate : null,
         date: sessionDate,
       });
@@ -157,10 +182,14 @@ export const SessionLogModal = ({ session, treatmentName, onClose, onSaved }: Se
 
         <div className="px-6 py-5 space-y-5">
           <div>
-            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2 block">Session Date</label>
+            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2 block">
+              Session Date{(minDate || maxDate) ? ` (within ${minDate || '…'} → ${maxDate || '…'})` : ''}
+            </label>
             <input
               type="date"
               value={sessionDate || ''}
+              min={minDate || undefined}
+              max={maxDate || undefined}
               onChange={e => setSessionDate(e.target.value || null)}
               className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-700 focus:ring-2 focus:ring-indigo-400 focus:border-indigo-400 transition-all"
             />
@@ -168,12 +197,12 @@ export const SessionLogModal = ({ session, treatmentName, onClose, onSaved }: Se
 
           <div>
             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2 block">Status</label>
-            <div className="flex gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
-                onClick={() => { setAttended(1); setCancelled(0); }}
-                className={`flex-1 px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
-                  attended === 1 && cancelled === 0
+                onClick={() => setStatus('attended')}
+                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
+                  currentStatus === 'attended'
                     ? 'bg-emerald-50 border-emerald-300 text-emerald-700 shadow-sm'
                     : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
                 }`}
@@ -182,9 +211,20 @@ export const SessionLogModal = ({ session, treatmentName, onClose, onSaved }: Se
               </button>
               <button
                 type="button"
-                onClick={() => { setCancelled(1); setAttended(0); }}
-                className={`flex-1 px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
-                  cancelled === 1
+                onClick={() => setStatus('noShow')}
+                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
+                  currentStatus === 'noShow'
+                    ? 'bg-orange-50 border-orange-300 text-orange-700 shadow-sm'
+                    : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
+                }`}
+              >
+                No-show
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatus('cancelled')}
+                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
+                  currentStatus === 'cancelled'
                     ? 'bg-rose-50 border-rose-300 text-rose-700 shadow-sm'
                     : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
                 }`}
@@ -193,9 +233,9 @@ export const SessionLogModal = ({ session, treatmentName, onClose, onSaved }: Se
               </button>
               <button
                 type="button"
-                onClick={() => { setAttended(0); setCancelled(0); }}
-                className={`flex-1 px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
-                  attended === 0 && cancelled === 0
+                onClick={() => setStatus('pending')}
+                className={`px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all ${
+                  currentStatus === 'pending'
                     ? 'bg-amber-50 border-amber-300 text-amber-700 shadow-sm'
                     : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
                 }`}

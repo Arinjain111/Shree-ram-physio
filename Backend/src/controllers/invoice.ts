@@ -247,6 +247,15 @@ export const updateInvoice = async (req: Request, res: Response) => {
     if (treatments) {
       const validatedTreatments = treatments.map((t: unknown) => TreatmentSchema.parse(t));
 
+      // Explicitly delete child treatment_sessions BEFORE deleting treatments.
+      // Some Postgres adapters don't fire `onDelete: Cascade` inside the
+      // same transaction as the parent deleteMany — without this, the old
+      // session rows would orphan and re-appear on the next cloud sync
+      // (Audit bug D14).
+      await tx.treatmentSession.deleteMany({
+        where: { treatment: { invoiceId } },
+      });
+
       // Delete existing treatments
       await tx.treatment.deleteMany({
         where: { invoiceId },

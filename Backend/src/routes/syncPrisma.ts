@@ -8,6 +8,6 @@ const router = Router();
 router.post('/', asyncHandler(syncData));
 
 // GET /api/sync/status - Check if updates are available (Cached)
-router.get('/status', asyncHandler(getSyncStatus as any));
+router.get('/status', asyncHandler(getSyncStatus));
 
 export default router;

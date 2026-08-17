@@ -198,8 +198,16 @@ export function registerInvoiceHandlers() {
         : await prisma.invoice.create({ data: invoiceRow });
 
       // Create treatments
+      //
+      // For each treatment we ALSO pre-create its `treatment_sessions` rows
+      // (one per session slot, with date striped across [startDate, endDate]).
+      // Previously the user had to go to the Sessions tab and click
+      // "Initialize Sessions" manually per treatment — which they routinely
+      // forgot, leading to the "0/N completed" phantom state. Auto-init on
+      // save eliminates that step AND makes the upcoming "Today" view
+      // useful immediately after a new invoice is created.
       for (const treatment of validatedData.treatments) {
-        await prisma.treatment.create({
+        const created = await prisma.treatment.create({
           data: {
             invoiceId: invoice.id,
             name: treatment.name,
@@ -208,9 +216,38 @@ export function registerInvoiceHandlers() {
             startDate: new Date(treatment.startDate),
             endDate: new Date(treatment.endDate),
             amount: treatment.amount,
-            syncStatus: 'PENDING'
+            syncStatus: 'PENDING',
+            lastSyncAt: null
           }
         });
+
+        const start = new Date(treatment.startDate);
+        const end = new Date(treatment.endDate);
+        const spanDays = Math.max(0, Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
+        const stepDays = treatment.sessions > 1 && spanDays > 0
+          ? Math.floor(spanDays / (treatment.sessions - 1))
+          : 0;
+        for (let i = 0; i < treatment.sessions; i++) {
+          const slotDate = new Date(start);
+          slotDate.setDate(slotDate.getDate() + stepDays * i);
+          await prisma.treatmentSession.create({
+            data: {
+              treatmentId: created.id,
+              sessionNumber: i + 1,
+              date: slotDate,
+              attended: 0,
+              cancelled: 0,
+              noShow: 0,
+              isHoliday: 0,
+              painBefore: null,
+              painAfter: null,
+              notes: '',
+              exercisesPerformed: '',
+              syncStatus: 'PENDING',
+              lastSyncAt: null
+            }
+          });
+        }
       }
 
       clearCache('invoices');
@@ -462,9 +499,18 @@ export function registerInvoiceHandlers() {
         });
 
         // Replace treatments
+        // Explicitly delete treatment_sessions first so the cascade is
+        // deterministic inside the transaction (some Postgres adapter
+        // configs don't fire onDelete:Cascade inside the same tx — this is
+        // bug D14 from the audit). Then delete treatments. Then recreate
+        // both, with session slots pre-initialized (see save-invoice for the
+        // same rationale — eliminates the "0/N completed" phantom state).
+        await tx.treatmentSession.deleteMany({
+          where: { treatment: { invoiceId: existing.id } }
+        });
         await tx.treatment.deleteMany({ where: { invoiceId: existing.id } });
         for (const treatment of validatedData.treatments) {
-          await tx.treatment.create({
+          const created = await tx.treatment.create({
             data: {
               invoiceId: existing.id,
               name: treatment.name,
@@ -473,9 +519,38 @@ export function registerInvoiceHandlers() {
               startDate: new Date(treatment.startDate),
               endDate: new Date(treatment.endDate),
               amount: treatment.amount,
-              syncStatus: 'PENDING'
+              syncStatus: 'PENDING',
+              lastSyncAt: null
             }
           });
+
+          const start = new Date(treatment.startDate);
+          const end = new Date(treatment.endDate);
+          const spanDays = Math.max(0, Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
+          const stepDays = treatment.sessions > 1 && spanDays > 0
+            ? Math.floor(spanDays / (treatment.sessions - 1))
+            : 0;
+          for (let i = 0; i < treatment.sessions; i++) {
+            const slotDate = new Date(start);
+            slotDate.setDate(slotDate.getDate() + stepDays * i);
+            await tx.treatmentSession.create({
+              data: {
+                treatmentId: created.id,
+                sessionNumber: i + 1,
+                date: slotDate,
+                attended: 0,
+                cancelled: 0,
+                noShow: 0,
+                isHoliday: 0,
+                painBefore: null,
+                painAfter: null,
+                notes: '',
+                exercisesPerformed: '',
+                syncStatus: 'PENDING',
+                lastSyncAt: null
+              }
+            });
+          }
         }
       });
 

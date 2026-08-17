@@ -8,6 +8,7 @@ import rateLimit from 'express-rate-limit';
 import syncRoutes from './routes/syncPrisma';
 import patientRoutes from './routes/patient';
 import invoiceRoutes from './routes/invoice';
+import sessionRoutes from './routes/session';
 import treatmentPresetRoutes from './routes/treatmentPreset';
 import clinicalRoutes from './routes/clinical';
 import resetRoutes from './routes/reset';
@@ -82,6 +83,7 @@ app.get('/health', (_req: Request, res: Response) => {
 app.use('/api/sync', syncRoutes);
 app.use('/api/patients', requireApiKey, patientRoutes);
 app.use('/api/invoices', requireApiKey, invoiceRoutes);
+app.use('/api/sessions', requireApiKey, sessionRoutes);
 app.use('/api/presets', requireApiKey, treatmentPresetRoutes);
 app.use('/api/clinical', requireApiKey, clinicalRoutes);
 app.use('/api/database', requireApiKey, resetRoutes);

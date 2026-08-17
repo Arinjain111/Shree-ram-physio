@@ -385,6 +385,12 @@ export class PrismaSyncEngine {
           exercisesPerformed: ts.exercisesPerformed,
           progress: ts.progress,
           cancelled: ts.cancelled,
+          noShow: ts.noShow ?? 0,
+          // Backfill isHoliday for local rows that pre-date the is_holiday
+          // column (added in v2.6.0). initDatabase adds the column with
+          // DEFAULT 0, so pre-migration holiday rows have is_holiday = 0
+          // despite sessionNumber = -1 + cancelled = 1.
+          isHoliday: ts.isHoliday ?? (ts.sessionNumber === -1 ? 1 : 0),
           rescheduledDate: ts.rescheduledDate ? ts.rescheduledDate.toISOString().split('T')[0] : null,
           updatedAt: ts.updatedAt.toISOString()
         }))
@@ -886,13 +892,21 @@ export class PrismaSyncEngine {
           });
 
           if (!localSession) {
-            localSession = await this.prisma.treatmentSession.findFirst({
-              where: {
-                cloudId: null,
-                treatmentId: localTreatment.id,
-                sessionNumber: cloudSession.sessionNumber
-              }
-            });
+            // Only rebind a placeholder to a cloud row if the cloud row is
+            // NOT a holiday and the local placeholder is NOT a holiday. This
+            // was the source of the "holiday overwrote real session"
+            // corruption — both keyed on (treatmentId, sessionNumber).
+            const cloudIsHoliday = (cloudSession as any).isHoliday === 1 || cloudSession.sessionNumber === -1;
+            if (!cloudIsHoliday) {
+              localSession = await this.prisma.treatmentSession.findFirst({
+                where: {
+                  cloudId: null,
+                  treatmentId: localTreatment.id,
+                  sessionNumber: cloudSession.sessionNumber,
+                  isHoliday: 0
+                }
+              });
+            }
           }
 
           const sessionPayload = {
@@ -907,6 +921,16 @@ export class PrismaSyncEngine {
             exercisesPerformed: cloudSession.exercisesPerformed ?? '',
             progress: cloudSession.progress ?? null,
             cancelled: cloudSession.cancelled ?? 0,
+            noShow: (cloudSession as any).noShow ?? 0,
+            // Backfill isHoliday for cloud rows that pre-date the
+            // is_holiday column (added in v2.6.0). The column has DEFAULT 0
+            // server-side, so existing holiday rows that were INSERTed
+            // before the migration have is_holiday = 0 even though their
+            // sessionNumber is -1 and cancelled is 1. We can't distinguish
+            // "real cancelled session" from "legacy holiday" purely from
+            // is_holiday, so we use the same sessionNumber-sentinel check
+            // the server uses. (v2.6.0 production-safety audit.)
+            isHoliday: (cloudSession as any).isHoliday ?? (cloudSession.sessionNumber === -1 ? 1 : 0),
             rescheduledDate: cloudSession.rescheduledDate ? new Date(cloudSession.rescheduledDate) : null,
             syncStatus: 'SYNCED',
             lastSyncAt: new Date()
@@ -1217,7 +1241,9 @@ export class PrismaSyncEngine {
       if (this.pendingSync) {
         this.pendingSync = false;
         logger.debug('sync', 'Running queued sync');
-        this.performSync().catch(() => {});
+        this.performSync().catch((err) => {
+          logger.error('sync', 'Queued re-sync failed', { error: err instanceof Error ? err.message : String(err) });
+        });
       }
     }
   }
@@ -1231,7 +1257,16 @@ export class PrismaSyncEngine {
         timeout: PrismaSyncEngine.HEALTH_TIMEOUT_MS
       });
       return true;
-    } catch {
+    } catch (err) {
+      // Distinguishing failure modes here is helpful when debugging sync
+      // outages — DNS errors, server 5xx, and TCP-refused all stack up
+      // differently. The full error string is logged at debug level
+      // because connectivity checks happen on every sync attempt and
+      // spamming the warn channel while the backend is intentionally
+      // down would be noise.
+      logger.debug('connectivity', 'Connectivity check failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
       return false;
     }
   }

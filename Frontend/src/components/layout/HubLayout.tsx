@@ -20,10 +20,10 @@ const ROUTE_CHUNK_LOADERS: Record<string, () => Promise<unknown>> = {
   '/invoice-customizer': () => import('@/pages/InvoiceCustomizer'),
   '/finances': () => import('@/pages/Finances'),
   '/reports': () => import('@/pages/Reports'),
-  '/inventory': () => import('@/pages/Inventory'),
   '/settings': () => import('@/pages/Settings'),
   '/treatment-settings': () => import('@/pages/TreatmentSettings'),
   '/database-find': () => import('@/pages/DatabaseFind'),
+  '/today': () => import('@/pages/TodayDashboard'),
 };
 
 const preloaders: Record<string, () => void> = Object.fromEntries(
@@ -47,7 +47,7 @@ export default function HubLayout({ tabs }: HubLayoutProps) {
       <div className="fixed top-0 left-0 right-0 z-40 bg-white/90 backdrop-blur-md border-b border-white/60 shadow-xs px-4 sm:px-6 py-3 flex items-center justify-between">
 
         {/* LEFT: PageHeader Title Portal Target */}
-        <div id="page-header-left" className="flex items-center gap-4 flex-1 min-w-[200px]">
+        <div id="page-header-left" className="flex items-center gap-4 flex-1 min-w-50">
           {/* Default back button if a child doesn't mount its own header immediately */}
           <button
             onClick={() => navigate('/')}
@@ -64,14 +64,14 @@ export default function HubLayout({ tabs }: HubLayoutProps) {
           <div className="bg-slate-100/50 p-1 rounded-[20px] flex items-center gap-1 shadow-inner ring-1 ring-slate-200/50 backdrop-blur-md">
             <button
               onClick={() => navigate('/')}
-              className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-white rounded-[16px] transition-all group hidden lg:block"
+              className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-white rounded-2xl transition-all group hidden lg:block"
               title="Back to Hubs"
               aria-label="Back to Hubs"
             >
               <HomeIcon width={18} height={18} className="group-hover:scale-110 transition-transform" />
             </button>
 
-            <div className="w-[2px] h-4 bg-slate-200/80 mx-1 rounded-full hidden lg:block" />
+            <div className="w-1 h-4 bg-slate-200/80 mx-1 rounded-full hidden lg:block" />
 
             {tabs.map((tab) => (
               <NavLink
@@ -80,7 +80,7 @@ export default function HubLayout({ tabs }: HubLayoutProps) {
                 onMouseEnter={() => preloaders[tab.path]?.()}
                 onFocus={() => preloaders[tab.path]?.()}
                 className={({ isActive }) =>
-                  `px-5 py-2 rounded-[16px] text-sm font-medium transition-all duration-300 flex items-center gap-2 ${
+                  `px-5 py-2 rounded-2xl text-sm font-medium transition-all duration-300 flex items-center gap-2 ${
                     isActive
                       ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200/60'
                       : 'text-slate-500 hover:bg-white/60 hover:text-indigo-600'
@@ -95,7 +95,7 @@ export default function HubLayout({ tabs }: HubLayoutProps) {
         </div>
 
         {/* RIGHT: PageHeader Actions Portal Target */}
-        <div id="page-header-right" className="flex items-center justify-end gap-3 flex-1 min-w-[200px]">
+        <div id="page-header-right" className="flex items-center justify-end gap-3 flex-1 min-w-50">
         </div>
       </div>
 

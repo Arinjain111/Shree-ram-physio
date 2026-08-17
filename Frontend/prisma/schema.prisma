@@ -221,6 +221,8 @@ model TreatmentSession {
   exercisesPerformed String @default("") @map("exercises_performed")
   progress         String?
   cancelled        Int      @default(0)
+  noShow           Int      @default(0) @map("no_show")
+  isHoliday        Int      @default(0) @map("is_holiday")
   rescheduledDate  DateTime? @map("rescheduled_date")
   
   cloudId          Int?     @map("cloud_id")
@@ -234,6 +236,9 @@ model TreatmentSession {
   @@map("treatment_sessions")
   @@index([treatmentId])
   @@index([syncStatus])
+  @@index([date])
+  @@index([noShow])
+  @@index([isHoliday])
 }
 
 model Expense {

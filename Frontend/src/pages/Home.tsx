@@ -1,53 +1,53 @@
 import { useNavigate } from 'react-router-dom';
-import { HomeIcon } from '@/components/icons';
 import { DocumentTextIcon, ChartBarIcon, UsersIcon, Cog6ToothIcon } from '@heroicons/react/24/outline';
+import clinicLogo from '../../assets/shri-ram-physio-clinic-logo.jpg';
 
 const Home = () => {
   const navigate = useNavigate();
 
   const hubs = [
     {
+      title: 'Patients & Attendance',
+      icon: UsersIcon,
+      description: 'Manage daily attendance, track treatment sessions, and browse full patient records.',
+      features: ['Attendance & Schedule', 'Patient Records'],
+      path: '/today',
+      color: 'from-indigo-500 to-purple-600',
+      textColor: 'text-indigo-600',
+      bgLight: 'bg-indigo-50/60',
+      border: 'border-indigo-100',
+    },
+    {
       title: 'Billing & Invoicing',
       icon: DocumentTextIcon,
-      description: 'Generate new patient invoices and customize your clinic billing layout.',
-      features: ['Invoice Generator', 'Layout Customizer'],
+      description: 'Generate new patient invoices, manage payment receipts, and customize your clinic billing layout.',
+      features: ['Generator', 'Customizer'],
       path: '/invoice-generator',
       color: 'from-blue-500 to-indigo-600',
-      textColor: 'text-indigo-600',
-      bgLight: 'bg-indigo-50/50',
-      border: 'border-indigo-100',
+      textColor: 'text-blue-600',
+      bgLight: 'bg-blue-50/60',
+      border: 'border-blue-100',
     },
     {
       title: 'Clinic Management',
       icon: ChartBarIcon,
-      description: 'Track your revenue, analyze performance reports, and manage clinic inventory.',
-      features: ['Finances', 'Analytics Reports', 'Stock Inventory'],
+      description: 'Track clinic revenue, analyze treatment completion and pain relief reports, and monitor finances.',
+      features: ['Finances', 'Reports'],
       path: '/finances',
       color: 'from-emerald-500 to-teal-600',
       textColor: 'text-teal-600',
-      bgLight: 'bg-teal-50/50',
+      bgLight: 'bg-teal-50/60',
       border: 'border-teal-100',
-    },
-    {
-      title: 'Patient Database',
-      icon: UsersIcon,
-      description: 'Search through existing patient records and view comprehensive treatment history.',
-      features: ['Patient Search', 'Treatment Records'],
-      path: '/database-find',
-      color: 'from-purple-500 to-fuchsia-600',
-      textColor: 'text-fuchsia-600',
-      bgLight: 'bg-fuchsia-50/50',
-      border: 'border-fuchsia-100',
     },
     {
       title: 'Configuration',
       icon: Cog6ToothIcon,
-      description: 'Configure application settings, database location, and clinical presets.',
-      features: ['App Settings', 'Diagnosis Presets', 'Treatment Presets'],
+      description: 'Configure application settings, cloud sync, database management, and clinical presets.',
+      features: ['App Settings', 'Presets'],
       path: '/settings',
       color: 'from-slate-600 to-slate-800',
       textColor: 'text-slate-600',
-      bgLight: 'bg-slate-50/50',
+      bgLight: 'bg-slate-50/60',
       border: 'border-slate-200',
     }
   ];
@@ -55,21 +55,21 @@ const Home = () => {
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-in fade-in zoom-in-95 duration-500">
       
-      {/* Premium Hero Header */}
-      <header className="relative bg-white rounded-3xl shadow-md p-10 mb-10 border border-slate-100 overflow-hidden">
-        {/* Decorative background blobs */}
-        <div className="absolute top-0 right-0 -mr-20 -mt-20 w-64 h-64 rounded-full bg-blue-50 pointer-events-none" />
-        <div className="absolute bottom-0 left-0 -ml-20 -mb-20 w-64 h-64 rounded-full bg-emerald-50 pointer-events-none" />
-        
-        <div className="relative flex items-center gap-6">
-          <div className="p-4 bg-linear-to-br from-indigo-500 to-purple-600 text-white rounded-2xl shadow-sm">
-            <HomeIcon width={40} height={40} />
+      {/* Professional Clinic Header */}
+      <header className="bg-white rounded-2xl sm:rounded-3xl shadow-xs border border-slate-200/80 p-6 sm:p-8 mb-8">
+        <div className="flex items-center gap-5 sm:gap-6">
+          <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl border border-slate-200/90 bg-white flex items-center justify-center p-1.5 shrink-0 shadow-xs ring-1 ring-slate-100">
+            <img
+              src={clinicLogo}
+              alt="Shree Ram Physiotherapy Logo"
+              className="w-full h-full object-contain rounded-xl"
+            />
           </div>
           <div>
-            <h1 className="text-4xl sm:text-5xl font-extrabold text-transparent bg-clip-text bg-linear-to-r from-slate-800 to-slate-600 tracking-tight mb-2">
-              Shree Ram Physiotherapy
+            <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-1">
+              Shree Ram Physiotherapy & Rehabilitation Centre
             </h1>
-            <p className="text-slate-500 text-lg sm:text-xl font-medium">
+            <p className="text-slate-500 text-sm sm:text-base font-medium">
               Clinic Management & Invoicing System
             </p>
           </div>
@@ -77,39 +77,39 @@ const Home = () => {
       </header>
 
       {/* Main Hub Grid */}
-      <main className="grid grid-cols-1 md:grid-cols-2 gap-8">
+      <main className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {hubs.map((hub) => {
           const Icon = hub.icon;
           return (
             <div
               key={hub.path}
               onClick={() => navigate(hub.path)}
-              className={`relative bg-white rounded-3xl shadow-sm hover:shadow-md transition-shadow duration-200 cursor-pointer group border border-slate-100 overflow-hidden flex flex-col`}
+              className="relative bg-white rounded-2xl sm:rounded-3xl shadow-xs hover:shadow-md hover:border-slate-300 transition-all duration-200 cursor-pointer group border border-slate-200/80 overflow-hidden flex flex-col"
             >
-              <div className="p-8 flex-1 flex flex-col relative z-10">
-                <div className="flex items-start justify-between mb-6">
-                  <div className={`w-16 h-16 rounded-2xl ${hub.bgLight} ${hub.border} border flex items-center justify-center`}>
-                    <Icon className={`w-8 h-8 ${hub.textColor}`} strokeWidth={1.5} />
+              <div className="p-6 flex-1 flex flex-col relative z-10">
+                <div className="flex items-start justify-between mb-4">
+                  <div className={`w-12 h-12 rounded-2xl ${hub.bgLight} ${hub.border} border flex items-center justify-center`}>
+                    <Icon className={`w-6 h-6 ${hub.textColor}`} strokeWidth={1.5} />
                   </div>
-                  <div className={`w-10 h-10 rounded-full bg-slate-50 flex items-center justify-center text-slate-400 group-hover:${hub.textColor} group-hover:bg-slate-100 transition-colors duration-200`}>
-                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <div className="w-9 h-9 rounded-full bg-slate-50 border border-slate-200/60 flex items-center justify-center text-slate-400 group-hover:text-indigo-600 group-hover:bg-indigo-50 group-hover:border-indigo-100 transition-all duration-200">
+                    <svg className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 5l7 7-7 7" />
                     </svg>
                   </div>
                 </div>
                 
-                <h2 className="text-3xl font-semibold text-slate-800 mb-3 tracking-tight">
+                <h2 className="text-xl font-semibold text-slate-900 mb-2 tracking-tight">
                   {hub.title}
                 </h2>
                 
-                <p className="text-slate-500 text-lg mb-6 flex-1 font-medium leading-relaxed">
+                <p className="text-slate-500 text-sm mb-5 flex-1 font-medium leading-relaxed">
                   {hub.description}
                 </p>
                 
                 {/* Feature Pills */}
                 <div className="flex flex-wrap gap-2 mt-auto">
                   {hub.features.map(feature => (
-                    <span key={feature} className="px-3.5 py-1.5 bg-slate-50 border border-slate-200/60 text-slate-500 text-sm font-medium rounded-xl">
+                    <span key={feature} className="px-3 py-1 bg-slate-50 border border-slate-200/70 text-slate-600 text-xs font-medium rounded-lg">
                       {feature}
                     </span>
                   ))}

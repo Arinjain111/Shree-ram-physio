@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useUI } from '@/context/UIContext';
 import { useInvoicePrinter } from '@/hooks/useInvoicePrinter';
 import { useSyncManager } from '@/hooks/useSyncManager';
@@ -99,6 +100,9 @@ const DatabaseFind = () => {
     return () => clearTimeout(handler);
   }, [searchQuery]);
 
+  const [searchParams] = useSearchParams();
+  const targetPatientId = searchParams.get('patientId');
+
   // Group by Patient Name (Pre-computation)
   const allPatientGroups = useMemo(() => {
     const grouped = new Map<string, DatabaseInvoice[]>();
@@ -109,6 +113,19 @@ const DatabaseFind = () => {
     });
     return Array.from(grouped.entries());
   }, [invoices]);
+
+  // Automatically open target patient's detail pane if navigated with ?patientId=
+  useEffect(() => {
+    if (targetPatientId && allPatientGroups.length > 0) {
+      const pid = Number(targetPatientId);
+      const match = allPatientGroups.find(([, invs]) =>
+        invs.some(inv => inv.patient?.id === pid || (inv as any).patientId === pid)
+      );
+      if (match) {
+        setSelectedPatient(match[1]);
+      }
+    }
+  }, [targetPatientId, allPatientGroups]);
 
   // Filter & Sort Logic
   const processedGroups = useMemo(() => {
@@ -221,8 +238,8 @@ const DatabaseFind = () => {
   return (
     <div className="w-full min-h-fit bg-slate-50/50 flex flex-col -mx-6 px-6">
         <PageHeader 
-          breadcrumb="Database"
-          title="Patient Database"
+          breadcrumb="Patients"
+          title="Patient Records"
           icon={<div className="p-2 bg-indigo-100 text-indigo-700 rounded-lg"><SearchIcon /></div>}
           actions={
             <div className="flex items-center gap-2">

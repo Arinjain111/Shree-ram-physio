@@ -412,18 +412,23 @@ const PatientForm = ({ patient, setPatient, TransactionId, setTransactionId, pay
         {/* UPI Transaction ID placed between Contact Number and UHID */}
         <div className="relative">
           <label className="block text-sm font-medium text-gray-600 mb-1">
-            UPI/Card Transaction ID
+            {paymentMethod === 'UPI' ? 'UPI Transaction ID (UTR)' : paymentMethod === 'Card' ? 'Card Transaction ID' : 'UPI/Card Transaction ID'}
           </label>
           <div className="relative">
             <input
               type="text"
               value={TransactionId || ''}
               onChange={(e) => setTransactionId && setTransactionId(e.target.value)}
+              onFocus={() => {
+                if (paymentMethod === 'UPI' && (!TransactionId || TransactionId.trim() === '')) {
+                  setTransactionId && setTransactionId('UTR-');
+                }
+              }}
               disabled={!(paymentMethod === 'UPI' || paymentMethod === 'Card')}
               className={`w-full px-4 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 transition-all outline-none font-medium ${
                 !(paymentMethod === 'UPI' || paymentMethod === 'Card') ? 'bg-slate-100 cursor-not-allowed text-slate-500' : 'bg-slate-50/50 text-slate-800'
               }`}
-              placeholder={paymentMethod === 'UPI' || paymentMethod === 'Card' ? "Enter transaction ID" : "Requires UPI or Card"}
+              placeholder={paymentMethod === 'UPI' ? "e.g., UTR-123456789012" : paymentMethod === 'Card' ? "Enter transaction ID" : "Requires UPI or Card"}
             />
           </div>
         </div>

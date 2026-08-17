@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useUI } from '@/context/UIContext';
 import { useLogger } from '@/utils/logger';
 import type { DatabaseInvoice } from '@/types/database.types';
+import type { TreatmentSessionSummary } from '@/types/database.types';
 import { InvoiceHistoryCard } from './InvoiceHistoryCard';
 import { TreatmentSessionPanel } from './TreatmentSessionPanel';
 import { ipcRenderer } from '@/lib/ipc';
@@ -22,13 +23,61 @@ export const PatientDetailModal = ({ invoices, onClose, onPrintInvoice }: Patien
   const [isDeleting, setIsDeleting] = useState(false);
   const log = useLogger();
 
+  // === Session stats for the patient header ===
+  //
+  // Headline conversion metric. We fetch this on mount so the chip next to
+  // the patient's name reflects actual attendance behaviour rather than the
+  // number of booked sessions. Falls back to no-chip if the IPC errors or
+  // returns no sessions.
+  const [sessionStats, setSessionStats] = useState<{
+    attendanceRate: number;
+    lastAttended: string | null;
+    nextSession: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!invoices || invoices.length === 0 || !invoices[0].patient?.id) {
+      setSessionStats(null);
+      return;
+    }
+    (async () => {
+      const res = await ipcRenderer.invoke('get-patient-sessions-summary', invoices[0].patient.id);
+      if (!res.success) { setSessionStats(null); return; }
+      const treatments: TreatmentSessionSummary[] = res.treatments || [];
+      let attended = 0, noShow = 0;
+      let lastAttended: string | null = null;
+      let nextSession: string | null = null;
+      for (const t of treatments) {
+        attended += t.attendedCount;
+        noShow += t.noShowCount;
+        for (const s of t.sessions) {
+          if (s.attended === 1 && s.date && (!lastAttended || s.date > lastAttended)) lastAttended = s.date;
+          if (s.attended === 0 && s.cancelled === 0 && s.noShow === 0 && s.isHoliday === 0 && s.date) {
+            if (!nextSession || s.date < nextSession) nextSession = s.date;
+          }
+        }
+      }
+      const attendanceRate = (attended + noShow) > 0 ? Math.round((attended / (attended + noShow)) * 100) : 0;
+      setSessionStats({ attendanceRate, lastAttended, nextSession });
+    })();
+  }, [invoices]);
+
   if (!invoices || invoices.length === 0) return null;
 
   const latest = invoices[0];
   const patient = latest.patient;
   
-  // Calculate total paid and payment modes across all invoices
-  const totalPaid = invoices.reduce((sum, inv) => sum + (inv.total || 0), 0);
+  // === Payment summary ===
+  //
+  // Previously the chip said "Total Paid" but summed `inv.total` (the billed
+  // amount), which silently over-reported paid revenue when partial invoices
+  // existed. Now: `totalBilled` sums the invoice totals, `totalPaid` sums
+  // `amountPaid`. We render the latter whenever any invoice has an explicit
+  // `amountPaid` (i.e. the post-payment-status-fix invoices); otherwise we
+  // fall back to the legacy behaviour of showing just "Billed".
+  const totalBilled = invoices.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
+  const totalPaid = invoices.reduce((sum, inv) => sum + (Number(inv.amountPaid ?? 0) || 0), 0);
+  const anyPartialInvoices = invoices.some(inv => typeof inv.amountPaid === 'number');
   const paymentModes = Array.from(new Set(invoices.map(inv => inv.paymentMethod || 'Cash')));
   const paymentModeText = paymentModes.length > 0 ? paymentModes.join(' / ') : 'Cash';
 
@@ -117,6 +166,24 @@ export const PatientDetailModal = ({ invoices, onClose, onPrintInvoice }: Patien
                   </div>
                 )}
 
+                {sessionStats?.lastAttended && (
+                  <>
+                    <div className="w-1 h-1 rounded-full bg-slate-300"></div>
+                    <div className="text-sm text-slate-600 font-medium">
+                      Last visit: <span className="text-slate-800">{sessionStats.lastAttended}</span>
+                    </div>
+                  </>
+                )}
+
+                {sessionStats?.nextSession && (
+                  <>
+                    <div className="w-1 h-1 rounded-full bg-slate-300"></div>
+                    <div className="text-sm font-bold text-teal-700 bg-teal-50 px-2 py-0.5 rounded-md border border-teal-100">
+                      Next: {sessionStats.nextSession}
+                    </div>
+                  </>
+                )}
+
                 <div className="w-1 h-1 rounded-full bg-slate-300"></div>
 
                 <div className="text-sm font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
@@ -124,8 +191,27 @@ export const PatientDetailModal = ({ invoices, onClose, onPrintInvoice }: Patien
                 </div>
 
                 <div className="text-sm font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100">
-                  Total Paid: ₹{totalPaid}
+                  {anyPartialInvoices ? `Total Paid: ₹${totalPaid.toLocaleString()}` : `Total Billed: ₹${totalBilled.toLocaleString()}`}
                 </div>
+                {anyPartialInvoices && totalPaid < totalBilled && (
+                  <div className="text-sm font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-100" title="Sum of invoice totals">
+                    Billed: ₹{totalBilled.toLocaleString()}
+                  </div>
+                )}
+
+                {sessionStats && (
+                  <div
+                    className="text-sm font-bold px-2 py-0.5 rounded-md border"
+                    title={`Attended / (attended + no-show) across all treatments${sessionStats.lastAttended ? `\nLast attended: ${sessionStats.lastAttended}` : ''}${sessionStats.nextSession ? `\nNext session: ${sessionStats.nextSession}` : ''}`}
+                    style={{
+                      color: sessionStats.attendanceRate >= 75 ? '#0d9488' : sessionStats.attendanceRate >= 50 ? '#d97706' : '#e11d48',
+                      background: sessionStats.attendanceRate >= 75 ? '#f0fdfa' : sessionStats.attendanceRate >= 50 ? '#fffbeb' : '#fff1f2',
+                      borderColor: sessionStats.attendanceRate >= 75 ? '#ccfbf1' : sessionStats.attendanceRate >= 50 ? '#fef3c7' : '#ffe4e6'
+                    }}
+                  >
+                    Attendance: {sessionStats.attendanceRate}%
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -189,7 +275,7 @@ export const PatientDetailModal = ({ invoices, onClose, onPrintInvoice }: Patien
           <div className="flex gap-1">
             {([
               { key: 'history' as TabKey, label: 'Invoice History' },
-              { key: 'sessions' as TabKey, label: 'Sessions' },
+              { key: 'sessions' as TabKey, label: 'Treatment Sessions' },
             ]).map(tab => (
               <button
                 key={tab.key}
@@ -207,7 +293,7 @@ export const PatientDetailModal = ({ invoices, onClose, onPrintInvoice }: Patien
         </div>
 
         {/* Modal Content */}
-        <div className="overflow-y-auto p-8 bg-slate-50/50">
+        <div className="overflow-y-auto p-8 bg-slate-50/50 custom-scrollbar">
           <div className="space-y-6">
             {activeTab === 'history' && (
               <>

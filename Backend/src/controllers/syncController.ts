@@ -18,7 +18,7 @@ interface SyncResult {
     treatments: Array<{ id: number; invoiceId: number; name: string; duration: string; sessions: number; startDate: Date; endDate: Date; amount: number; createdAt: Date; updatedAt: Date }>;
     inventoryItems: Array<{ id: number; name: string; description: string | null; stock: number; costPrice: number; sellingPrice: number; createdAt: Date; updatedAt: Date }>;
     inventoryTransactions: Array<{ id: number; itemId: number; type: string; quantity: number; pricePerUnit: number; totalAmount: number; date: Date; notes: string | null; createdAt: Date; updatedAt: Date }>;
-    treatmentSessions: Array<{ id: number; treatmentId: number; sessionNumber: number; date: Date | null; attended: number; painBefore: number | null; painAfter: number | null; notes: string; exercisesPerformed: string; progress: string | null; cancelled: number; rescheduledDate: Date | null; createdAt: Date; updatedAt: Date }>;
+    treatmentSessions: Array<{ id: number; treatmentId: number; sessionNumber: number; date: Date | null; attended: number; painBefore: number | null; painAfter: number | null; notes: string; exercisesPerformed: string; progress: string | null; cancelled: number; noShow: number; isHoliday: number; rescheduledDate: Date | null; createdAt: Date; updatedAt: Date }>;
   };
   conflicts: Array<{ localId?: number; originalNumber: string; newNumber: string; reason: string }>;
 }
@@ -433,6 +433,8 @@ export const syncData = async (req: Request, res: Response) => {
           exercisesPerformed: session.exercisesPerformed ?? '',
           progress: session.progress ?? null,
           cancelled: session.cancelled ?? 0,
+          noShow: (session as any).noShow ?? 0,
+          isHoliday: (session as any).isHoliday ?? (session.sessionNumber === -1 ? 1 : 0),
           rescheduledDate: session.rescheduledDate ? new Date(session.rescheduledDate) : null,
         };
 
@@ -444,12 +446,42 @@ export const syncData = async (req: Request, res: Response) => {
             create: sessionData,
           });
         } else {
-          const existing = await prisma.treatmentSession.findFirst({
-            where: {
-              treatmentId: resolvedTreatmentId,
-              sessionNumber: session.sessionNumber,
-            },
-          });
+          // Dedup by (treatmentId, sessionNumber) — but only for non-holiday
+          // rows. Holidays share sessionNumber=-1, so deduping them would
+          // collapse all holidays for a treatment into one slot. Holidays
+          // are deduped by (treatmentId, isHoliday, date) only — `notes`
+          // is treated as a last-write-wins payload field, so re-saving a
+          // holiday on the same date with different notes updates the
+          // existing row instead of creating a duplicate. (v2.6.0 audit:
+          // previously the dedup also required matching `notes`, which
+          // produced two cloud rows for the same (treatmentId, date)
+          // whenever one had notes and the other didn't.)
+          const isHoliday = sessionData.isHoliday === 1;
+          let existing: any = null;
+          if (!isHoliday) {
+            existing = await prisma.treatmentSession.findFirst({
+              where: {
+                treatmentId: resolvedTreatmentId,
+                sessionNumber: session.sessionNumber,
+                isHoliday: 0,
+              },
+            });
+          } else if (sessionData.date) {
+            // Holidays: find the single existing row for the same
+            // (treatmentId, date) if any. The notes field on the incoming
+            // sessionData will overwrite the existing row's notes via the
+            // `update({ data: sessionData })` call below — the most recent
+            // write wins, which is the standard LWW contract for the rest
+            // of the sync engine.
+            existing = await prisma.treatmentSession.findFirst({
+              where: {
+                treatmentId: resolvedTreatmentId,
+                isHoliday: 1,
+                date: sessionData.date,
+              },
+            });
+          }
+
           if (existing) {
             cloudSession = await prisma.treatmentSession.update({
               where: { id: existing.id },
@@ -569,59 +601,53 @@ export const syncData = async (req: Request, res: Response) => {
   }
 };
 
-export const getSyncStatus = async (req: Request, res: Response) => {
-  try {
-    const [lastPatient, lastInvoice, lastTreatment, lastInvItem, lastInvTxn, lastSession] = await Promise.all([
-      prisma.patient.findFirst({
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.invoice.findFirst({
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.treatment.findFirst({
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.inventoryItem.findFirst({
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.inventoryTransaction.findFirst({
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.treatmentSession.findFirst({
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-    ]);
+export const getSyncStatus = async (_req: Request, res: Response) => {
+  // Errors now flow through the central `errorHandler` via `asyncHandler`
+  // + `ApiError` rather than this controller rendering its own 500.
+  // This keeps the failure shape uniform with every other mutating
+  // endpoint (`{success, message, code?}` instead of ad-hoc JSON).
+  const [lastPatient, lastInvoice, lastTreatment, lastInvItem, lastInvTxn, lastSession] = await Promise.all([
+    prisma.patient.findFirst({
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.invoice.findFirst({
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.treatment.findFirst({
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.inventoryItem.findFirst({
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.inventoryTransaction.findFirst({
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.treatmentSession.findFirst({
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+  ]);
 
-    const timestamps = [
-      lastPatient?.updatedAt,
-      lastInvoice?.updatedAt,
-      lastTreatment?.updatedAt,
-      lastInvItem?.updatedAt,
-      lastInvTxn?.updatedAt,
-      lastSession?.updatedAt
-    ].filter((d): d is Date => !!d);
+  const timestamps = [
+    lastPatient?.updatedAt,
+    lastInvoice?.updatedAt,
+    lastTreatment?.updatedAt,
+    lastInvItem?.updatedAt,
+    lastInvTxn?.updatedAt,
+    lastSession?.updatedAt
+  ].filter((d): d is Date => !!d);
 
-    const lastModified = timestamps.length > 0
-      ? new Date(Math.max(...timestamps.map(d => d.getTime())))
-      : new Date(0);
+  const lastModified = timestamps.length > 0
+    ? new Date(Math.max(...timestamps.map(d => d.getTime())))
+    : new Date(0);
 
-    res.json({
-      success: true,
-      lastModified: lastModified.toISOString()
-    });
-  } catch (error) {
-    logger.error('sync', 'Failed to fetch sync status', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch sync status'
-    });
-  }
+  res.json({
+    success: true,
+    lastModified: lastModified.toISOString()
+  });
 };

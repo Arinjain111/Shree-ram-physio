@@ -242,6 +242,33 @@ export const SyncPayloadSchema = z.object({
       updatedAt: z.string().datetime(),
     })
   ).optional(),
+  // treatmentSessions is the session-log payload (attendance, pain scores,
+  // holiday/leave rows). Added in v2.6.0 alongside the new `noShow` and
+  // `isHoliday` columns — the wire payload was assembled manually in
+  // prismaSyncEngine.ts before this schema entry existed, which meant
+  // SyncPayloadSchema saw `treatmentSessions` as `unknown` for a release.
+  // The sessionNumber = -1 sentinel is allowed (holiday/leave rows).
+  treatmentSessions: z.array(
+    z.object({
+      id: z.number().int().positive().optional(),
+      cloudId: z.number().int().positive().nullish(),
+      treatmentCloudId: z.number().int().positive().nullish(),
+      treatmentId: z.number().int().positive(),
+      sessionNumber: z.number().int().min(-1),
+      date: z.string().nullable().optional(),
+      attended: z.number().int().min(0).max(1).default(0),
+      painBefore: z.number().int().min(0).max(10).nullable().optional(),
+      painAfter: z.number().int().min(0).max(10).nullable().optional(),
+      notes: z.string().max(2000).nullable().optional(),
+      exercisesPerformed: z.string().max(2000).nullable().optional(),
+      progress: z.enum(['improving', 'stable', 'worsening']).nullable().optional(),
+      cancelled: z.number().int().min(0).max(1).default(0),
+      noShow: z.number().int().min(0).max(1).default(0),
+      isHoliday: z.number().int().min(0).max(1).default(0),
+      rescheduledDate: z.string().nullable().optional(),
+      updatedAt: z.string().datetime(),
+    })
+  ).optional(),
 });
 
 export type SyncPayload = z.infer<typeof SyncPayloadSchema>;
@@ -290,6 +317,30 @@ export const SyncResponseSchema = z.object({
     treatments: z.array(TreatmentSchema),
     inventoryItems: z.array(z.any()),
     inventoryTransactions: z.array(z.any()),
+    // Treatment sessions downloaded from cloud. Previously untyped; in
+    // v2.6.0 the schema entry was added so `noShow`/`isHoliday` could
+    // round-trip cleanly. Date fields come back as ISO strings (the
+    // Prisma adapter serializes them server-side).
+    treatmentSessions: z.array(
+      z.object({
+        id: z.number().int(),
+        treatmentId: z.number().int(),
+        sessionNumber: z.number().int(),
+        date: z.string().nullable(),
+        attended: z.number().int().min(0).max(1),
+        painBefore: z.number().int().min(0).max(10).nullable(),
+        painAfter: z.number().int().min(0).max(10).nullable(),
+        notes: z.string(),
+        exercisesPerformed: z.string(),
+        progress: z.string().nullable(),
+        cancelled: z.number().int().min(0).max(1),
+        noShow: z.number().int().min(0).max(1),
+        isHoliday: z.number().int().min(0).max(1),
+        rescheduledDate: z.string().nullable(),
+        createdAt: z.string(),
+        updatedAt: z.string(),
+      })
+    ),
   }),
   conflicts: z.array(
     z.object({
@@ -449,6 +500,8 @@ export const TreatmentSessionUpdateSchema = z.object({
   exercisesPerformed: z.string().max(1000).optional(),
   progress: z.enum(['improving', 'stable', 'worsening', '']).nullable().optional(),
   cancelled: z.number().int().min(0).max(1).optional(),
+  noShow: z.number().int().min(0).max(1).optional(),
+  isHoliday: z.number().int().min(0).max(1).optional(),
   rescheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
 });

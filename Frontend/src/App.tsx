@@ -17,7 +17,7 @@ const TreatmentSettings = lazy(() => import('./pages/TreatmentSettings'));
 const Settings = lazy(() => import('./pages/Settings'));
 const Finances = lazy(() => import('./pages/Finances'));
 const Reports = lazy(() => import('./pages/Reports'));
-const Inventory = lazy(() => import('./pages/Inventory'));
+const TodayDashboard = lazy(() => import('./pages/TodayDashboard'));
 
 function App() {
   return (
@@ -26,6 +26,15 @@ function App() {
       <div className="px-4 flex-1">
         <Routes>
           <Route path="/" element={<PageLoader><Home /></PageLoader>} />
+
+          {/* Patients & Attendance Hub */}
+          <Route element={<HubLayout tabs={[
+            { label: 'Attendance & Schedule', path: '/today' },
+            { label: 'Patient Records', path: '/database-find' }
+          ]} />}>
+            <Route path="/today" element={<PageLoader><TodayDashboard /></PageLoader>} />
+            <Route path="/database-find" element={<PageLoader><DatabaseFind /></PageLoader>} />
+          </Route>
 
           {/* Billing & Invoicing Hub */}
           <Route element={<HubLayout tabs={[
@@ -39,12 +48,10 @@ function App() {
           {/* Clinic Management Hub */}
           <Route element={<HubLayout tabs={[
             { label: 'Finances', path: '/finances' },
-            { label: 'Inventory', path: '/inventory' },
             { label: 'Reports', path: '/reports' }
           ]} />}>
             <Route path="/finances" element={<PageLoader><Finances /></PageLoader>} />
             <Route path="/reports" element={<PageLoader><Reports /></PageLoader>} />
-            <Route path="/inventory" element={<PageLoader><Inventory /></PageLoader>} />
           </Route>
 
           {/* Configuration Hub */}
@@ -54,13 +61,6 @@ function App() {
           ]} />}>
             <Route path="/settings" element={<PageLoader><Settings /></PageLoader>} />
             <Route path="/treatment-settings" element={<PageLoader><TreatmentSettings /></PageLoader>} />
-          </Route>
-
-          {/* Patient Database Hub (Single Tab for now) */}
-          <Route element={<HubLayout tabs={[
-            { label: 'Patient Search', path: '/database-find' }
-          ]} />}>
-            <Route path="/database-find" element={<PageLoader><DatabaseFind /></PageLoader>} />
           </Route>
         </Routes>
       </div>

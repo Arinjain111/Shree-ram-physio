@@ -287,8 +287,6 @@ const Settings = () => {
                           { label: 'Patients', key: 'patients' as const },
                           { label: 'Invoices', key: 'invoices' as const },
                           { label: 'Treatments', key: 'treatments' as const },
-                          { label: 'Inventory Items', key: 'inventoryItems' as const },
-                          { label: 'Inv. Transactions', key: 'inventoryTransactions' as const },
                         ].map(row => {
                           const count = (syncStatus as any)?.[row.key] ?? undefined;
                           return (

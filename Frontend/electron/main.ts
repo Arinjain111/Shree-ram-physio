@@ -182,7 +182,9 @@ app.whenReady().then(async () => {
   // Start auto-sync (every 10 minutes)
   syncEngine.startAutoSync(10 * 60 * 1000);
   // Run an initial sync on startup
-  syncEngine.performSync().catch(() => {});
+  syncEngine.performSync().catch((err) => {
+    logger.error('sync', 'Initial sync failed', { error: err instanceof Error ? err.message : String(err) });
+  });
 
   // Register IPC handlers
   registerIpcHandlers(syncEngine);
