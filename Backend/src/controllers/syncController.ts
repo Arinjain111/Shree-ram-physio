@@ -33,23 +33,24 @@ export const syncData = async (req: Request, res: Response) => {
   const log = logger.child({ fields: { endpoint: 'sync' } });
   log.debug('sync', 'Request received');
 
-  try {
-    const { lastSyncTime, patients, invoices, treatments, inventoryItems, inventoryTransactions, treatmentSessions } = validateOrThrow<SyncRequest>(
-      SyncRequestSchema,
-      req.body
-    );
+  const { lastSyncTime, patients, invoices, treatments, inventoryItems, inventoryTransactions, treatmentSessions } = validateOrThrow<SyncRequest>(
+    SyncRequestSchema,
+    req.body
+  );
 
-    log.info('sync', 'Sync request received', {
-      incoming: {
-        patients: patients?.length || 0,
-        invoices: invoices?.length || 0,
-        treatments: treatments?.length || 0,
-        inventoryItems: inventoryItems?.length || 0,
-        inventoryTransactions: inventoryTransactions?.length || 0,
-        treatmentSessions: treatmentSessions?.length || 0,
-      },
-      mode: lastSyncTime ? 'incremental' : 'full',
-    });
+  log.info('sync', 'Sync request received', {
+    incoming: {
+      patients: patients?.length || 0,
+      invoices: invoices?.length || 0,
+      treatments: treatments?.length || 0,
+      inventoryItems: inventoryItems?.length || 0,
+      inventoryTransactions: inventoryTransactions?.length || 0,
+      treatmentSessions: treatmentSessions?.length || 0,
+    },
+    mode: lastSyncTime ? 'incremental' : 'full',
+  });
+
+  try {
 
     const result: SyncResult = {
       synced: {
@@ -589,13 +590,22 @@ export const syncData = async (req: Request, res: Response) => {
     success: true,
     ...result,
   });
-  } catch (error) {
+} catch (error) {
     // Re-throw so the central error handler can render the response.
     // We still log here for visibility since sync errors are common and
     // worth tracking separately from generic 500s.
     log.error('sync', 'Sync failed', {
       error: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
+      incoming: {
+        patients: patients?.length || 0,
+        invoices: invoices?.length || 0,
+        treatments: treatments?.length || 0,
+        inventoryItems: inventoryItems?.length || 0,
+        inventoryTransactions: inventoryTransactions?.length || 0,
+        treatmentSessions: treatmentSessions?.length || 0,
+      },
+      mode: lastSyncTime ? 'incremental' : 'full',
     });
     throw error;
   }
