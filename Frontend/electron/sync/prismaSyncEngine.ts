@@ -867,56 +867,52 @@ export class PrismaSyncEngine {
         } else {
           // Cloud count >= 50% of local SYNCED count — looks like a real
           // full sync. Run the cleanup.
-          if (cloudPatientIds.length > 0) {
-            const deletedPatients = await this.prisma.patient.deleteMany({
-              where: {
-                cloudId: { not: null, notIn: cloudPatientIds },
-                syncStatus: 'SYNCED'
-              }
+          // Helper to safely delete local records that don't exist in the cloud
+          // avoids SQLite parameter limits on large NOT IN clauses
+          const cleanupDeletedRecords = async (modelName: 'patient' | 'treatment' | 'treatmentSession', cloudIds: number[]) => {
+            const model = this.prisma[modelName] as any;
+            const allLocal = await model.findMany({
+              where: { cloudId: { not: null }, syncStatus: 'SYNCED' },
+              select: { id: true, cloudId: true }
             });
-            if (deletedPatients.count > 0) {
-              logger.debug('sync', 'Removed patients that no longer exist in cloud', { count: deletedPatients.count });
+            
+            const cloudIdSet = new Set(cloudIds);
+            const idsToDelete = allLocal
+              .filter((row: any) => row.cloudId !== null && !cloudIdSet.has(row.cloudId))
+              .map((row: any) => row.id);
+              
+            let deletedCount = 0;
+            for (let i = 0; i < idsToDelete.length; i += 500) {
+              const res = await model.deleteMany({
+                where: { id: { in: idsToDelete.slice(i, i + 500) } }
+              });
+              deletedCount += res.count;
+            }
+            return deletedCount;
+          };
+
+          if (cloudPatientIds.length > 0) {
+            const deletedCount = await cleanupDeletedRecords('patient', cloudPatientIds);
+            if (deletedCount > 0) {
+              logger.debug('sync', 'Removed patients that no longer exist in cloud', { count: deletedCount });
             }
           }
 
           // === INVOICE CLEANUP — PERMANENTLY DISABLED ===
-          //
-          // Invoices are financial records. Deleting them based on a cloud
-          // server's response is too dangerous — a misconfigured sync, a
-          // reset cloud DB, a network proxy that truncated the response, or
-          // a backend bug can all return a partial snapshot. Once an invoice
-          // is gone from local SQLite it cannot be recovered unless the user
-          // has a manual backup.
-          //
-          // We previously attempted to gate this with a <50% ratio guard,
-          // but "the cloud returned >50% of what we have locally" is still
-          // not strong enough evidence to delete a financial record. The
-          // ONLY path that should delete an invoice is:
-          //   - DatabaseFind UI → user clicks Delete → "delete everywhere"
-          //     (which calls a dedicated IPC and pushes the deletion to cloud)
-          // Sync is additive/upsert-only for invoices by design.
-          //
-          // (Intentionally no `if (cloudInvoiceIds.length > 0)` block here.)
+          // (Intentionally no cloudInvoiceIds cleanup here.)
 
           if (cloudTreatmentIds.length > 0) {
-            const deletedTreatments = await this.prisma.treatment.deleteMany({
-              where: {
-                cloudId: { not: null, notIn: cloudTreatmentIds },
-                syncStatus: 'SYNCED'
-              }
-            });
-            if (deletedTreatments.count > 0) {
-              logger.debug('sync', 'Removed treatments that no longer exist in cloud', { count: deletedTreatments.count });
+            const deletedCount = await cleanupDeletedRecords('treatment', cloudTreatmentIds);
+            if (deletedCount > 0) {
+              logger.debug('sync', 'Removed treatments that no longer exist in cloud', { count: deletedCount });
             }
           }
 
           const cloudSessionIds = (updates.treatmentSessions || []).map((s: any) => s.id);
           if (cloudSessionIds.length > 0) {
-            const deletedSessions = await this.prisma.treatmentSession.deleteMany({
-              where: { cloudId: { not: null, notIn: cloudSessionIds }, syncStatus: 'SYNCED' }
-            });
-            if (deletedSessions.count > 0) {
-              logger.debug('sync', 'Removed treatment sessions no longer in cloud', { count: deletedSessions.count });
+            const deletedCount = await cleanupDeletedRecords('treatmentSession', cloudSessionIds);
+            if (deletedCount > 0) {
+              logger.debug('sync', 'Removed treatment sessions no longer in cloud', { count: deletedCount });
             }
           }
         }
