@@ -12,7 +12,16 @@
     "dist/**/*",
     "dist-electron/**/*",
     "node_modules/**/*",
-    "package.json"
+    "package.json",
+    "!node_modules/**/*.map",
+    "!node_modules/**/*.md",
+    "!node_modules/**/*.ts",
+    "!node_modules/**/*.d.ts",
+    "!node_modules/**/test/**",
+    "!node_modules/**/tests/**",
+    "!node_modules/**/docs/**",
+    "!node_modules/**/example/**",
+    "!node_modules/**/examples/**"
   ],
   "asarUnpack": [
     "node_modules/better-sqlite3/**/*",

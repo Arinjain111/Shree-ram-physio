@@ -257,22 +257,37 @@ const SHORTCUTS: Array<{ shortcut: string; expands: string }> = [
   { shortcut: 'bppv', expands: 'Vertigo / BPPV' },
 ];
 
-export function seedClinicalData(): void {
-  const Database = loadBetterSqlite3();
-  const dbPath = path.join(app.getPath('userData'), 'shri-ram-physio.db');
+export function seedClinicalData(existingDb?: any): void {
+  let db = existingDb;
+  let shouldClose = false;
 
-  if (!fs.existsSync(dbPath)) {
-    logger.debug('db', 'DB not found, skipping diagnosis seed');
-    return;
+  if (!db) {
+    const Database = loadBetterSqlite3();
+    const dbPath = path.join(app.getPath('userData'), 'shri-ram-physio.db');
+
+    if (!fs.existsSync(dbPath)) {
+      logger.debug('db', 'DB not found, skipping diagnosis seed');
+      return;
+    }
+
+    db = new Database(dbPath);
+    shouldClose = true;
   }
 
-  const db = new Database(dbPath);
-
   try {
-    const existingDiagnosis = db.prepare('SELECT COUNT(*) as count FROM clinical_presets WHERE category = \'diagnosis\'').get() as { count: number };
-    const existingExercise = db.prepare('SELECT COUNT(*) as count FROM clinical_presets WHERE category = \'exercise\'').get() as { count: number };
+    const existingDiagnosis = db.prepare('SELECT COUNT(*) as count FROM clinical_presets WHERE category = \'diagnosis\'').get() as { count: number } | undefined;
+    const existingExercise = db.prepare('SELECT COUNT(*) as count FROM clinical_presets WHERE category = \'exercise\'').get() as { count: number } | undefined;
+    const existingShortcuts = db.prepare('SELECT COUNT(*) as count FROM diagnosis_shortcuts').get() as { count: number } | undefined;
 
-    if (existingDiagnosis.count === 0) {
+    const diagCount = existingDiagnosis?.count ?? 0;
+    const exerCount = existingExercise?.count ?? 0;
+    const shortcutCount = existingShortcuts?.count ?? 0;
+
+    if (diagCount > 0 && exerCount > 0 && shortcutCount > 0) {
+      return;
+    }
+
+    if (diagCount === 0) {
       logger.info('db', 'Seeding diagnosis presets');
       const insertDiagnosis = db.prepare('INSERT OR IGNORE INTO clinical_presets (name, category, frequency) VALUES (?, \'diagnosis\', ?)');
       const insertMany = db.transaction((items: string[]) => {
@@ -284,7 +299,7 @@ export function seedClinicalData(): void {
       logger.info('db', 'Seeded diagnosis presets', { count: DIAGNOSIS_PRESETS.length });
     }
 
-    if (existingExercise.count === 0) {
+    if (exerCount === 0) {
       logger.info('db', 'Seeding exercise presets');
       const insertExercise = db.prepare('INSERT OR IGNORE INTO clinical_presets (name, category, frequency) VALUES (?, \'exercise\', ?)');
       const insertMany = db.transaction((items: string[]) => {
@@ -296,25 +311,24 @@ export function seedClinicalData(): void {
       logger.info('db', 'Seeded exercise presets', { count: EXERCISE_PRESETS.length });
     }
 
-    if (existingDiagnosis.count > 0 && existingExercise.count > 0) {
-      db.close();
-      return;
+    if (shortcutCount === 0) {
+      logger.info('db', 'Seeding diagnosis shortcuts');
+      const insertShortcut = db.prepare('INSERT OR IGNORE INTO diagnosis_shortcuts (shortcut, expands) VALUES (?, ?)');
+
+      const insertShortcuts = db.transaction((items: Array<{ shortcut: string; expands: string }>) => {
+        for (const item of items) {
+          insertShortcut.run(item.shortcut, item.expands);
+        }
+      });
+
+      insertShortcuts(SHORTCUTS);
+      logger.info('db', 'Seeded diagnosis shortcuts', { count: SHORTCUTS.length });
     }
-
-    logger.info('db', 'Seeding diagnosis shortcuts');
-    const insertShortcut = db.prepare('INSERT OR IGNORE INTO diagnosis_shortcuts (shortcut, expands) VALUES (?, ?)');
-
-    const insertShortcuts = db.transaction((items: Array<{ shortcut: string; expands: string }>) => {
-      for (const item of items) {
-        insertShortcut.run(item.shortcut, item.expands);
-      }
-    });
-
-    insertShortcuts(SHORTCUTS);
-    logger.info('db', 'Seeded diagnosis shortcuts', { count: SHORTCUTS.length });
   } catch (error) {
     logger.error('db', 'Failed to seed diagnosis data', { error: error instanceof Error ? error.message : String(error) });
   } finally {
-    db.close();
+    if (shouldClose && db) {
+      db.close();
+    }
   }
 }

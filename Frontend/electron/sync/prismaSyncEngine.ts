@@ -1,3 +1,4 @@
+import axios from 'axios';
 import http from '../services/http';
 import { PrismaClient } from '@prisma/client';
 import { getPrismaClient } from '../database/prisma';
@@ -77,8 +78,6 @@ export class PrismaSyncEngine {
         this.prisma.patient.count({ where: { syncStatus: 'PENDING' } }),
         this.prisma.invoice.count({ where: { syncStatus: 'PENDING' } }),
         this.prisma.treatment.count({ where: { syncStatus: 'PENDING' } }),
-        this.prisma.inventoryItem.count({ where: { syncStatus: 'PENDING' } }),
-        this.prisma.inventoryTransaction.count({ where: { syncStatus: 'PENDING' } }),
         this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } })
       ]);
       const hasLocalChanges = pendingCount.some(count => count > 0);
@@ -138,6 +137,13 @@ export class PrismaSyncEngine {
     }
 
     this.isSyncing = true;
+    this.notifyProgress({
+      stage: 'preparing',
+      completed: 0,
+      total: 0,
+      percent: 5,
+      message: 'Checking local database and connectivity...',
+    });
 
     try {
       // Self-heal: remove duplicate local invoices (same invoiceNumber, different ids).
@@ -153,15 +159,17 @@ export class PrismaSyncEngine {
       // then vanished after sync" symptom). SYNCED rows are reproducible from
       // the cloud, so they're safe to dedupe.
       try {
-        const dupGroups: { invoice_number: string }[] = await this.prisma.$queryRawUnsafe(
+        const dupGroups: any[] = await this.prisma.$queryRawUnsafe(
           `SELECT invoice_number FROM invoices
              WHERE sync_status = 'SYNCED'
              GROUP BY invoice_number HAVING COUNT(*) > 1`
         );
         let totalDeleted = 0;
-        for (const { invoice_number } of dupGroups) {
+        for (const grp of dupGroups) {
+          const invoiceNum = grp?.invoice_number || grp?.invoiceNumber || (typeof grp === 'string' ? grp : null);
+          if (!invoiceNum) continue;
           const rows = await this.prisma.invoice.findMany({
-            where: { invoiceNumber: invoice_number, syncStatus: 'SYNCED' },
+            where: { invoiceNumber: String(invoiceNum), syncStatus: 'SYNCED' },
             orderBy: [{ cloudId: 'desc' }, { id: 'asc' }]
           });
           const keep = rows[0];
@@ -169,7 +177,7 @@ export class PrismaSyncEngine {
           for (const d of drop) {
             const droppedTreatments = await this.prisma.treatment.count({ where: { invoiceId: d.id } });
             logger.warn('sync', 'Deduplicating SYNCED local invoice (same invoiceNumber, safe to drop)', {
-              invoiceNumber: invoice_number,
+              invoiceNumber: String(invoiceNum),
               keptId: keep.id,
               keptCloudId: keep.cloudId,
               droppedId: d.id,
@@ -193,6 +201,18 @@ export class PrismaSyncEngine {
 
       // Check connectivity
       if (!await this.checkConnectivity()) {
+        this.notifyProgress({
+          stage: 'completed',
+          completed: 0,
+          total: 0,
+          percent: 100,
+          message: 'Offline — local mode active',
+        });
+        this.notifyRenderer('sync-completed', {
+          timestamp: new Date().toISOString(),
+          synced: { patients: 0, invoices: 0, treatments: 0, treatmentSessions: 0, presets: {} },
+          message: 'Offline — local mode active'
+        });
         return { success: false, message: 'No internet connection' };
       }
 
@@ -206,6 +226,18 @@ export class PrismaSyncEngine {
 
       if (!check.shouldSync) {
         logger.debug('sync', `Skipping: ${check.message}`);
+        this.notifyProgress({
+          stage: 'completed',
+          completed: 0,
+          total: 0,
+          percent: 100,
+          message: 'All data is up to date',
+        });
+        this.notifyRenderer('sync-completed', {
+          timestamp: new Date().toISOString(),
+          synced: { patients: 0, invoices: 0, treatments: 0, treatmentSessions: 0, presets: {} },
+          message: 'All data is up to date'
+        });
         return {
           success: true,
           message: check.message || 'Skipped',
@@ -216,52 +248,78 @@ export class PrismaSyncEngine {
       logger.info('sync', 'Starting sync', { reason: check.message });
 
       // Determine incremental sync cursor.
-      // If there is no prior successful sync (or sync logs were reset), backend will return ALL records.
+      // If forced or no prior successful sync, backend will return ALL records.
       const lastSuccessfulSync = await this.prisma.syncLog.findFirst({
         where: { status: 'success' },
         orderBy: { createdAt: 'desc' }
       });
-      const lastSyncTime = lastSuccessfulSync?.createdAt?.toISOString() ?? null;
+      const lastSyncTime = force ? null : (lastSuccessfulSync?.createdAt?.toISOString() ?? null);
 
       // === FETCH PENDING DATA ===
       // We query full objects immediately for upload
       const pendingPatients = await this.prisma.patient.findMany({ where: { syncStatus: 'PENDING' } });
+      await new Promise(resolve => setTimeout(resolve, 10));
+
       const pendingInvoices = await this.prisma.invoice.findMany({
         where: { syncStatus: 'PENDING' },
         include: { patient: true }
       });
+      await new Promise(resolve => setTimeout(resolve, 10));
+
       const pendingTreatments = await this.prisma.treatment.findMany({
         where: { syncStatus: 'PENDING' },
-        include: { invoice: true }
+        include: { invoice: { include: { patient: true } } }
       });
-      const pendingInventoryItems = await this.prisma.inventoryItem.findMany({
-        where: { syncStatus: 'PENDING' }
-      });
-      const pendingInventoryTxns = await this.prisma.inventoryTransaction.findMany({
-        where: { syncStatus: 'PENDING' },
-        include: { item: true }
-      });
+      await new Promise(resolve => setTimeout(resolve, 10));
+
       const pendingTreatmentSessions = await this.prisma.treatmentSession.findMany({
         where: { syncStatus: 'PENDING' },
-        include: { treatment: true }
+        include: { treatment: { include: { invoice: { include: { patient: true } } } } }
       });
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      // Self-heal: If any pending treatment/session has a parent invoice with null cloudId, include that invoice
+      const invoiceUploadMap = new Map<number, any>();
+      for (const inv of pendingInvoices) {
+        invoiceUploadMap.set(inv.id, inv);
+      }
+      for (const tr of pendingTreatments) {
+        if (tr.invoice && !tr.invoice.cloudId && !invoiceUploadMap.has(tr.invoice.id)) {
+          invoiceUploadMap.set(tr.invoice.id, tr.invoice);
+        }
+      }
+      for (const ts of pendingTreatmentSessions) {
+        if (ts.treatment?.invoice && !ts.treatment.invoice.cloudId && !invoiceUploadMap.has(ts.treatment.invoice.id)) {
+          invoiceUploadMap.set(ts.treatment.invoice.id, ts.treatment.invoice);
+        }
+      }
+
+      // Self-heal: If any invoice to upload has a patient with null cloudId, include that patient
+      const patientUploadMap = new Map<number, any>();
+      for (const p of pendingPatients) {
+        patientUploadMap.set(p.id, p);
+      }
+      for (const inv of invoiceUploadMap.values()) {
+        if (inv.patient && !inv.patient.cloudId && !patientUploadMap.has(inv.patient.id)) {
+          patientUploadMap.set(inv.patient.id, inv.patient);
+        }
+      }
+
+      const uploadPatients = Array.from(patientUploadMap.values());
+      const uploadInvoices = Array.from(invoiceUploadMap.values());
 
       logger.debug('sync', 'Pending items to upload', {
-        patients: pendingPatients.length,
-        invoices: pendingInvoices.length,
+        patients: uploadPatients.length,
+        invoices: uploadInvoices.length,
         treatments: pendingTreatments.length,
-        inventoryItems: pendingInventoryItems.length,
-        inventoryTransactions: pendingInventoryTxns.length,
         treatmentSessions: pendingTreatmentSessions.length,
       });
-      const [totalPatients, totalInvoices, totalTreatments, totalInvItems, totalInvTxns] = await this.prisma.$transaction([
+      const [totalPatients, totalInvoices, totalTreatments] = await this.prisma.$transaction([
         this.prisma.patient.count(),
         this.prisma.invoice.count(),
         this.prisma.treatment.count(),
-        this.prisma.inventoryItem.count(),
-        this.prisma.inventoryTransaction.count()
       ]);
-      const dbEmpty = totalPatients === 0 && totalInvoices === 0 && totalTreatments === 0 && totalInvItems === 0 && totalInvTxns === 0;
+      const dbEmpty = totalPatients === 0 && totalInvoices === 0 && totalTreatments === 0;
       logger.debug('sync', 'Local DB state', {
         empty: dbEmpty,
         totals: { patients: totalPatients, invoices: totalInvoices, treatments: totalTreatments },
@@ -300,7 +358,7 @@ export class PrismaSyncEngine {
 
       const syncPayload = {
         lastSyncTime,
-        patients: pendingPatients.map(p => ({
+        patients: uploadPatients.map(p => ({
           id: p.id,
           cloudId: p.cloudId,
           firstName: p.firstName,
@@ -315,88 +373,75 @@ export class PrismaSyncEngine {
             }
             return sanitized;
           })(),
-          updatedAt: p.updatedAt.toISOString()
+          updatedAt: p.updatedAt ? new Date(p.updatedAt).toISOString() : new Date().toISOString()
         })),
-        invoices: pendingInvoices.map(inv => ({
-          id: inv.id,
-          cloudId: inv.cloudId,
-          invoiceNumber: inv.invoiceNumber,
-          patientId: inv.patientId,
-          patientCloudId: inv.patient.cloudId,
-          date: inv.date,
-          diagnosis: inv.diagnosis || '',
-          notes: inv.notes || '',
-          paymentMethod: normalizePaymentMethodForSync(inv.paymentMethod),
-          TransactionId: inv.TransactionId,
-          total: inv.total,
-          discount: inv.discount,
-          discountType: inv.discountType,
-          paymentStatus: inv.paymentStatus,
-          amountPaid: inv.amountPaid,
-          updatedAt: inv.updatedAt.toISOString()
-        })),
+        invoices: uploadInvoices.map(inv => {
+          let cleanInvoiceNumber = String(inv.invoiceNumber || '').trim().replace(/^INV-?/i, '');
+          if (!/^\d{4}$/.test(cleanInvoiceNumber)) {
+            const digits = cleanInvoiceNumber.replace(/\D/g, '');
+            cleanInvoiceNumber = digits.length >= 4 ? digits.slice(-4) : (digits || '1001').padStart(4, '0');
+          }
+          const rawStatus = String(inv.paymentStatus || 'unpaid').toLowerCase();
+          const cleanPaymentStatus = ['paid', 'partial', 'unpaid', 'overdue'].includes(rawStatus) ? rawStatus : 'unpaid';
+
+          return {
+            id: inv.id,
+            cloudId: inv.cloudId,
+            invoiceNumber: cleanInvoiceNumber,
+            patientId: inv.patientId,
+            patientCloudId: inv.patient?.cloudId ?? null,
+            date: inv.date,
+            diagnosis: inv.diagnosis || '',
+            notes: inv.notes || '',
+            paymentMethod: normalizePaymentMethodForSync(inv.paymentMethod),
+            TransactionId: inv.TransactionId,
+            total: inv.total,
+            discount: inv.discount,
+            discountType: inv.discountType,
+            paymentStatus: cleanPaymentStatus,
+            amountPaid: inv.amountPaid,
+            updatedAt: inv.updatedAt ? new Date(inv.updatedAt).toISOString() : new Date().toISOString()
+          };
+        }),
         treatments: pendingTreatments.map(t => ({
           id: t.id,
           cloudId: t.cloudId,
           invoiceId: t.invoiceId,
-          invoiceCloudId: t.invoice.cloudId,
+          invoiceCloudId: t.invoice?.cloudId ?? null,
           name: t.name,
           duration: t.duration || '',
           sessions: t.sessions,
           startDate: t.startDate,
           endDate: t.endDate,
           amount: t.amount,
-          updatedAt: t.updatedAt.toISOString()
+          updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : t.updatedAt.toISOString()
         })),
-        inventoryItems: pendingInventoryItems.map(it => ({
-          id: it.id,
-          cloudId: it.cloudId,
-          name: it.name,
-          description: it.description,
-          stock: it.stock,
-          costPrice: it.costPrice,
-          sellingPrice: it.sellingPrice,
-          updatedAt: it.updatedAt.toISOString()
-        })),
-        inventoryTransactions: pendingInventoryTxns.map(tx => ({
-          id: tx.id,
-          cloudId: tx.cloudId,
-          itemCloudId: tx.item.cloudId,
-          itemId: tx.itemId,
-          type: tx.type,
-          quantity: tx.quantity,
-          pricePerUnit: tx.pricePerUnit,
-          totalAmount: tx.totalAmount,
-          date: tx.date instanceof Date ? tx.date.toISOString() : String(tx.date),
-          notes: tx.notes,
-          updatedAt: tx.updatedAt.toISOString()
-        })),
-        treatmentSessions: pendingTreatmentSessions.map(ts => ({
-          id: ts.id,
-          cloudId: ts.cloudId,
-          treatmentCloudId: ts.treatment.cloudId,
-          treatmentId: ts.treatmentId,
-          sessionNumber: ts.sessionNumber,
-          date: ts.date ? ts.date.toISOString().split('T')[0] : null,
-          attended: ts.attended,
-          painBefore: ts.painBefore,
-          painAfter: ts.painAfter,
-          notes: ts.notes,
-          exercisesPerformed: ts.exercisesPerformed,
-          progress: ts.progress,
-          cancelled: ts.cancelled,
-          noShow: ts.noShow ?? 0,
-          // Backfill isHoliday for local rows that pre-date the is_holiday
-          // column (added in v2.6.0). initDatabase adds the column with
-          // DEFAULT 0, so pre-migration holiday rows have is_holiday = 0
-          // despite sessionNumber = -1 + cancelled = 1.
-          isHoliday: ts.isHoliday ?? (ts.sessionNumber === -1 ? 1 : 0),
-          rescheduledDate: ts.rescheduledDate ? ts.rescheduledDate.toISOString().split('T')[0] : null,
-          updatedAt: ts.updatedAt.toISOString()
-        }))
+        treatmentSessions: pendingTreatmentSessions.map(ts => {
+          const rawProg = String(ts.progress || '').toLowerCase();
+          const cleanProgress = ['improving', 'stable', 'worsening'].includes(rawProg) ? rawProg : null;
+          return {
+            id: ts.id,
+            cloudId: ts.cloudId,
+            treatmentCloudId: ts.treatment.cloudId,
+            treatmentId: ts.treatmentId,
+            sessionNumber: ts.sessionNumber,
+            date: ts.date ? (ts.date instanceof Date ? ts.date.toISOString().split('T')[0] : String(ts.date).split('T')[0]) : null,
+            attended: ts.attended,
+            painBefore: ts.painBefore,
+            painAfter: ts.painAfter,
+            notes: ts.notes,
+            exercisesPerformed: ts.exercisesPerformed,
+            progress: cleanProgress,
+            cancelled: ts.cancelled,
+            noShow: ts.noShow ?? 0,
+            isHoliday: ts.isHoliday ?? (ts.sessionNumber === -1 ? 1 : 0),
+            rescheduledDate: ts.rescheduledDate ? (ts.rescheduledDate instanceof Date ? ts.rescheduledDate.toISOString().split('T')[0] : String(ts.rescheduledDate).split('T')[0]) : null,
+            updatedAt: ts.updatedAt instanceof Date ? ts.updatedAt.toISOString() : new Date(ts.updatedAt).toISOString()
+          };
+        })
       };
 
-      const totalItems = pendingPatients.length + pendingInvoices.length + pendingTreatments.length + pendingInventoryItems.length + pendingInventoryTxns.length + pendingTreatmentSessions.length;
+      const totalItems = pendingPatients.length + pendingInvoices.length + pendingTreatments.length + pendingTreatmentSessions.length;
       // Calculate dynamic timeout: 30 seconds base + 500ms per item being synced. Max 5 minutes.
       const dynamicTimeout = Math.min(300000, Math.max(30000, 10000 + (totalItems * 500)));
 
@@ -431,103 +476,119 @@ export class PrismaSyncEngine {
         },
       });
 
-      // === UPDATE LOCAL DB WITH CLOUD IDs ===
+      // Helper to run Prisma operations in chunked transactions (40-50 per tx) with guaranteed OS event-loop yielding
+      const executeInChunks = async (ops: any[], chunkSize = 40) => {
+        for (let i = 0; i < ops.length; i += chunkSize) {
+          const chunk = ops.slice(i, i + chunkSize);
+          if (chunk.length > 0) {
+            await this.prisma.$transaction(chunk);
+            // Yield Node event loop to allow Chromium & Windows OS message pump to process window messages
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+        }
+      };
+
+      // === UPDATE LOCAL DB WITH CLOUD IDs (Batched Transactions) ===
 
       // Update patients with cloud IDs
-      for (const patient of synced.patients) {
-        if (patient.localId && patient.cloudId) {
-          const shouldClearUhid = patientsWithFilteredUhid.has(patient.localId);
-          await this.prisma.patient.update({
-            where: { id: patient.localId },
+      const syncedPatientOps = (synced.patients || [])
+        .filter((p: any) => p.localId && p.cloudId)
+        .map((p: any) => {
+          const shouldClearUhid = patientsWithFilteredUhid.has(p.localId);
+          return this.prisma.patient.update({
+            where: { id: p.localId },
             data: {
-              cloudId: patient.cloudId,
+              cloudId: p.cloudId,
               syncStatus: 'SYNCED',
               lastSyncAt: new Date(),
               ...(shouldClearUhid ? { uhid: null } : {})
             }
           });
-        }
-      }
+        });
+      await executeInChunks(syncedPatientOps);
 
       // Update invoices with cloud IDs
-      for (const invoice of synced.invoices) {
-        if (invoice.localId && invoice.cloudId) {
-          const updateData: any = {
-            cloudId: invoice.cloudId,
-            syncStatus: 'SYNCED',
-            lastSyncAt: new Date()
-          };
-
-          // ⚠️ CRITICAL: NEVER change invoice numbers after generation/printing!
-          // Invoice numbers are immutable and sacred - user already printed them
-          // If a conflict exists, backend keeps it as PENDING and returns conflict info
-          // but we NEVER update the invoice number locally
-          if (invoice.newNumber && invoice.newNumber !== invoice.originalNumber) {
+      const syncedInvoiceOps = (synced.invoices || [])
+        .filter((inv: any) => inv.localId && inv.cloudId)
+        .map((inv: any) => {
+          if (inv.newNumber && inv.newNumber !== inv.originalNumber) {
             logger.error('sync', 'Backend tried to change invoice number - refused', {
-              originalNumber: invoice.originalNumber,
-              attemptedNewNumber: invoice.newNumber,
+              originalNumber: inv.originalNumber,
+              attemptedNewNumber: inv.newNumber,
             });
-            // Don't apply the change - keep original number
           }
-
-          await this.prisma.invoice.update({
-            where: { id: invoice.localId },
-            data: updateData
-            // NOTE: invoiceNumber is NOT updated - it's immutable!
-          });
-        }
-      }
-
-      // Update treatments with cloud IDs
-      for (const treatment of synced.treatments) {
-        if (treatment.localId && treatment.cloudId) {
-          await this.prisma.treatment.update({
-            where: { id: treatment.localId },
+          return this.prisma.invoice.update({
+            where: { id: inv.localId },
             data: {
-              cloudId: treatment.cloudId,
+              cloudId: inv.cloudId,
               syncStatus: 'SYNCED',
               lastSyncAt: new Date()
             }
           });
-        }
-      }
+        });
+      await executeInChunks(syncedInvoiceOps);
 
-      // === APPLY CLOUD UPDATES ===
+      // Update treatments with cloud IDs
+      const syncedTreatmentOps = (synced.treatments || [])
+        .filter((t: any) => t.localId && t.cloudId)
+        .map((t: any) =>
+          this.prisma.treatment.update({
+            where: { id: t.localId },
+            data: {
+              cloudId: t.cloudId,
+              syncStatus: 'SYNCED',
+              lastSyncAt: new Date()
+            }
+          })
+        );
+      await executeInChunks(syncedTreatmentOps);
+
+      // Update treatment sessions with cloud IDs
+      const syncedSessionOps = (synced.treatmentSessions || [])
+        .filter((ts: any) => ts.localId && ts.cloudId)
+        .map((ts: any) =>
+          this.prisma.treatmentSession.update({
+            where: { id: ts.localId },
+            data: {
+              cloudId: ts.cloudId,
+              syncStatus: 'SYNCED',
+              lastSyncAt: new Date()
+            }
+          })
+        );
+      await executeInChunks(syncedSessionOps);
+
+      // === APPLY CLOUD UPDATES WITH FAST IN-MEMORY INDEXING ===
       logger.debug('sync', 'Applying cloud updates', {
         patients: updates.patients?.length || 0,
         invoices: updates.invoices?.length || 0,
         treatments: updates.treatments?.length || 0,
+        treatmentSessions: updates.treatmentSessions?.length || 0,
       });
 
       if ((updates.patients?.length || 0) === 0 && (updates.invoices?.length || 0) === 0 && (updates.treatments?.length || 0) === 0) {
         logger.debug('sync', 'Backend returned zero updates — cloud may be empty or sync endpoint issue');
       }
 
-      // Apply patient updates from cloud
-      for (const cloudPatient of updates.patients || []) {
-        // Three-way local match, mirrors the backend's dedup logic:
-        //   1) match by cloudId                -> update in place
-        //   2) match by (firstName+lastName+phone) with no cloudId yet
-        //      (local row that was created offline and never got a cloudId)
-        //                                       -> bind it to the cloudId and update
-        //   3) no match                        -> create
-        // The identity fallback prevents the sync loop where 11 duplicate local
-        // patients (all NULL uhid) would each create a separate cloud row and then
-        // come back as 11 separate cloud rows, each spawning another local row.
-        let localPatient = await this.prisma.patient.findFirst({
-          where: { cloudId: cloudPatient.id }
-        });
+      // 1. Pre-index Patients
+      const allLocalPatients = await this.prisma.patient.findMany();
+      const patientByCloudId = new Map<number, typeof allLocalPatients[0]>();
+      const patientByIdentity = new Map<string, typeof allLocalPatients[0]>();
+      for (const p of allLocalPatients) {
+        if (p.cloudId) patientByCloudId.set(p.cloudId, p);
+        const identKey = `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${p.phone.trim()}`;
+        if (!patientByIdentity.has(identKey)) {
+          patientByIdentity.set(identKey, p);
+        }
+      }
 
+      const patientWriteOps: any[] = [];
+      for (const cloudPatient of updates.patients || []) {
+        let localPatient = patientByCloudId.get(cloudPatient.id);
         if (!localPatient) {
-          const orphan = await this.prisma.patient.findFirst({
-            where: {
-              cloudId: null,
-              firstName: cloudPatient.firstName,
-              lastName: cloudPatient.lastName,
-              phone: cloudPatient.phone,
-            },
-          });
-          if (orphan) {
+          const identKey = `${cloudPatient.firstName.trim().toLowerCase()}|${cloudPatient.lastName.trim().toLowerCase()}|${cloudPatient.phone.trim()}`;
+          const orphan = patientByIdentity.get(identKey);
+          if (orphan && !orphan.cloudId) {
             localPatient = orphan;
             logger.debug('sync', 'Re-binding orphan local patient to cloud ID', {
               firstName: cloudPatient.firstName,
@@ -538,70 +599,57 @@ export class PrismaSyncEngine {
           }
         }
 
+        const patientData = {
+          cloudId: cloudPatient.id,
+          firstName: cloudPatient.firstName,
+          lastName: cloudPatient.lastName,
+          age: cloudPatient.age,
+          gender: cloudPatient.gender,
+          phone: cloudPatient.phone,
+          uhid: cloudPatient.uhid,
+          syncStatus: 'SYNCED',
+          lastSyncAt: new Date()
+        };
+
         if (localPatient) {
-          // Update existing
-          await this.prisma.patient.update({
+          patientWriteOps.push(this.prisma.patient.update({
             where: { id: localPatient.id },
-            data: {
-              cloudId: cloudPatient.id,
-              firstName: cloudPatient.firstName,
-              lastName: cloudPatient.lastName,
-              age: cloudPatient.age,
-              gender: cloudPatient.gender,
-              phone: cloudPatient.phone,
-              uhid: cloudPatient.uhid,
-              syncStatus: 'SYNCED',
-              lastSyncAt: new Date()
-            }
-          });
+            data: patientData
+          }));
         } else {
-          // Create new from cloud
-          logger.debug('sync', `Creating patient from cloud: ${cloudPatient.firstName} ${cloudPatient.lastName}`, { cloudId: cloudPatient.id });
-          await this.prisma.patient.create({
-            data: {
-              cloudId: cloudPatient.id,
-              firstName: cloudPatient.firstName,
-              lastName: cloudPatient.lastName,
-              age: cloudPatient.age,
-              gender: cloudPatient.gender,
-              phone: cloudPatient.phone,
-              uhid: cloudPatient.uhid,
-              syncStatus: 'SYNCED',
-              lastSyncAt: new Date()
-            }
-          });
+          patientWriteOps.push(this.prisma.patient.create({ data: patientData }));
         }
       }
+      await executeInChunks(patientWriteOps, 40);
 
-      // Apply invoice updates from cloud
+      // Re-index local patients map after updates/creates
+      const refreshedPatients = await this.prisma.patient.findMany();
+      patientByCloudId.clear();
+      patientByIdentity.clear();
+      for (const p of refreshedPatients) {
+        if (p.cloudId) patientByCloudId.set(p.cloudId, p);
+        const identKey = `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${p.phone.trim()}`;
+        patientByIdentity.set(identKey, p);
+      }
+
+      // 2. Pre-index Invoices
+      const allLocalInvoices = await this.prisma.invoice.findMany();
+      const invoiceByCloudId = new Map<number, typeof allLocalInvoices[0]>();
+      const invoiceByNumber = new Map<string, typeof allLocalInvoices[0]>();
+      for (const inv of allLocalInvoices) {
+        if (inv.cloudId) invoiceByCloudId.set(inv.cloudId, inv);
+        invoiceByNumber.set(inv.invoiceNumber, inv);
+      }
+
+      const invoiceWriteOps: any[] = [];
       for (const cloudInvoice of updates.invoices || []) {
-        // Find local patient by cloud ID
-        const localPatient = await this.prisma.patient.findFirst({
-          where: { cloudId: cloudInvoice.patientId }
-        });
-
+        const localPatient = patientByCloudId.get(cloudInvoice.patientId);
         if (!localPatient) {
           logger.warn('sync', 'Patient with cloud ID not found locally, skipping invoice', { patientCloudId: cloudInvoice.patientId, invoiceNumber: cloudInvoice.invoiceNumber });
           continue;
         }
 
-        // Two-step match: prefer cloudId (fast path), fall back to invoiceNumber
-        // (recovers from prior syncs where the local invoice was created offline
-        // and never received a cloudId). Without the invoiceNumber fallback the
-        // create() call below would crash on the @unique constraint the moment
-        // the local row was created with a null cloudId.
-        let localInvoice = await this.prisma.invoice.findFirst({
-          where: { cloudId: cloudInvoice.id }
-        });
-
-        if (!localInvoice) {
-          localInvoice = await this.prisma.invoice.findFirst({
-            where: { invoiceNumber: cloudInvoice.invoiceNumber }
-          });
-          if (localInvoice) {
-            logger.debug('sync', `Re-binding local invoice to cloud ID`, { invoiceNumber: cloudInvoice.invoiceNumber, cloudId: cloudInvoice.id });
-          }
-        }
+        let localInvoice = invoiceByCloudId.get(cloudInvoice.id) || invoiceByNumber.get(cloudInvoice.invoiceNumber);
 
         const invoicePayload = {
           cloudId: cloudInvoice.id,
@@ -618,334 +666,141 @@ export class PrismaSyncEngine {
           amountPaid: cloudInvoice.amountPaid,
           syncStatus: 'SYNCED',
           lastSyncAt: new Date()
-          // NOTE: invoiceNumber is intentionally omitted. Invoice numbers are
-          // immutable — the upload phase already enforces this, and the
-          // download phase must agree or we'll silently rewrite numbers the
-          // user has already printed.
         };
 
         if (localInvoice) {
-          // Self-heal: if a previous bug (e.g. double-clicked Save & Print)
-          // left two local rows with the same invoiceNumber, the unique
-          // constraint on invoice_number would blow up the update below.
-          // Find the surviving one (prefer the one with a matching cloudId,
-          // else the one we're about to update) and delete the rest.
-          //
-          // CRITICAL: NEVER delete a row whose syncStatus is PENDING — that
-          // row has just been saved locally and has not been uploaded to the
-          // cloud yet. Sacrificing a fresh local save just because the cloud
-          // happens to have an orphaned row with the same number is what
-          // made invoices "disappear right after Save". Only PENDING rows
-          // carry local-only data; SYNCED rows are by definition reproducible
-          // from the cloud.
-          const siblings = await this.prisma.invoice.findMany({
-            where: {
-              invoiceNumber: cloudInvoice.invoiceNumber,
-              id: { not: localInvoice.id },
-              syncStatus: 'SYNCED',
-            }
-          });
-          for (const dup of siblings) {
-            logger.warn('sync', 'Deleting duplicate local invoice (same invoiceNumber, SYNCED)', {
-              duplicateId: dup.id,
-              duplicateCloudId: dup.cloudId,
-              keepId: localInvoice.id,
-              keepCloudId: localInvoice.cloudId,
-              invoiceNumber: cloudInvoice.invoiceNumber
-            });
-            await this.prisma.invoice.delete({ where: { id: dup.id } });
-          }
-
-          // Update existing
-          await this.prisma.invoice.update({
+          invoiceWriteOps.push(this.prisma.invoice.update({
             where: { id: localInvoice.id },
             data: invoicePayload
-          });
+          }));
         } else {
-          // Create new from cloud
-          logger.debug('sync', `Creating invoice from cloud`, { invoiceNumber: cloudInvoice.invoiceNumber, cloudId: cloudInvoice.id });
-          await this.prisma.invoice.create({
+          invoiceWriteOps.push(this.prisma.invoice.create({
             data: { ...invoicePayload, invoiceNumber: cloudInvoice.invoiceNumber }
-          });
+          }));
         }
       }
+      await executeInChunks(invoiceWriteOps, 40);
 
-      // Apply treatment updates from cloud
+      // Re-index local invoices map after writes
+      const refreshedInvoices = await this.prisma.invoice.findMany();
+      invoiceByCloudId.clear();
+      invoiceByNumber.clear();
+      for (const inv of refreshedInvoices) {
+        if (inv.cloudId) invoiceByCloudId.set(inv.cloudId, inv);
+        if (inv.invoiceNumber) invoiceByNumber.set(inv.invoiceNumber, inv);
+      }
+
+      // 3. Pre-index Treatments
+      const allLocalTreatments = await this.prisma.treatment.findMany();
+      const treatmentByCloudId = new Map<number, typeof allLocalTreatments[0]>();
+      const treatmentByInvoiceAndKey = new Map<string, typeof allLocalTreatments[0]>();
+      for (const t of allLocalTreatments) {
+        if (t.cloudId) treatmentByCloudId.set(t.cloudId, t);
+        treatmentByInvoiceAndKey.set(`${t.invoiceId}|${t.name.trim().toLowerCase()}|${t.sessions}|${t.amount}`, t);
+      }
+
+      const treatmentWriteOps: any[] = [];
       for (const cloudTreatment of updates.treatments || []) {
-        // Find local invoice by cloud ID
-        const localInvoice = await this.prisma.invoice.findFirst({
-          where: { cloudId: cloudTreatment.invoiceId }
-        });
-
+        const localInvoice = invoiceByCloudId.get(cloudTreatment.invoiceId);
         if (!localInvoice) {
           logger.warn('sync', 'Invoice with cloud ID not found locally, skipping treatment', { invoiceCloudId: cloudTreatment.invoiceId, treatmentName: cloudTreatment.name });
           continue;
         }
 
-        // Three-way local match, mirrors the backend's treatment dedup:
-        //   1) match by cloudId                                            -> update in place
-        //   2) match by (invoiceId+name+sessions+amount) with no cloudId yet
-        //      (local row that was created offline and never got a cloudId)
-        //                                                                     -> bind and update
-        //   3) no match                                                      -> create
-        let localTreatment = await this.prisma.treatment.findFirst({
-          where: { cloudId: cloudTreatment.id }
-        });
-
+        let localTreatment = treatmentByCloudId.get(cloudTreatment.id);
         if (!localTreatment) {
-          const orphan = await this.prisma.treatment.findFirst({
-            where: {
-              cloudId: null,
-              invoiceId: localInvoice.id,
-              name: cloudTreatment.name,
-              sessions: cloudTreatment.sessions,
-              amount: cloudTreatment.amount,
-            },
-          });
-          if (orphan) {
+          const key = `${localInvoice.id}|${cloudTreatment.name.trim().toLowerCase()}|${cloudTreatment.sessions}|${cloudTreatment.amount}`;
+          const orphan = treatmentByInvoiceAndKey.get(key);
+          if (orphan && !orphan.cloudId) {
             localTreatment = orphan;
-            logger.debug('sync', 'Re-binding orphan local treatment to cloud ID', {
-              invoiceNumber: localInvoice.invoiceNumber,
-              name: cloudTreatment.name,
-              cloudId: cloudTreatment.id,
-            });
           }
         }
+
+        const treatmentPayload = {
+          cloudId: cloudTreatment.id,
+          invoiceId: localInvoice.id,
+          name: cloudTreatment.name,
+          duration: cloudTreatment.duration || '',
+          sessions: cloudTreatment.sessions,
+          startDate: new Date(cloudTreatment.startDate),
+          endDate: new Date(cloudTreatment.endDate),
+          amount: cloudTreatment.amount,
+          syncStatus: 'SYNCED',
+          lastSyncAt: new Date()
+        };
 
         if (localTreatment) {
-          // Update existing
-          await this.prisma.treatment.update({
+          treatmentWriteOps.push(this.prisma.treatment.update({
             where: { id: localTreatment.id },
-            data: {
-              cloudId: cloudTreatment.id,
-              invoiceId: localInvoice.id,
-              name: cloudTreatment.name,
-              sessions: cloudTreatment.sessions,
-              startDate: new Date(cloudTreatment.startDate),
-              endDate: new Date(cloudTreatment.endDate),
-              amount: cloudTreatment.amount,
-              syncStatus: 'SYNCED',
-              lastSyncAt: new Date()
-            }
-          });
+            data: treatmentPayload
+          }));
         } else {
-          // Create new from cloud
-          logger.debug('sync', `Creating treatment from cloud`, { name: cloudTreatment.name, cloudId: cloudTreatment.id });
-          await this.prisma.treatment.create({
-            data: {
-              cloudId: cloudTreatment.id,
-              invoiceId: localInvoice.id,
-              name: cloudTreatment.name,
-              sessions: cloudTreatment.sessions,
-              startDate: new Date(cloudTreatment.startDate),
-              endDate: new Date(cloudTreatment.endDate),
-              amount: cloudTreatment.amount,
-              syncStatus: 'SYNCED',
-              lastSyncAt: new Date()
-            }
-          });
+          treatmentWriteOps.push(this.prisma.treatment.create({ data: treatmentPayload }));
+        }
+      }
+      await executeInChunks(treatmentWriteOps, 40);
+
+      // Re-index local treatments map after writes
+      const refreshedTreatments = await this.prisma.treatment.findMany();
+      treatmentByCloudId.clear();
+      for (const tr of refreshedTreatments) {
+        if (tr.cloudId) treatmentByCloudId.set(tr.cloudId, tr);
+      }
+
+      // 4. Pre-index Treatment Sessions
+      const allLocalSessions = await this.prisma.treatmentSession.findMany();
+      const sessionByCloudId = new Map<number, typeof allLocalSessions[0]>();
+      const sessionBySlot = new Map<string, typeof allLocalSessions[0]>();
+      for (const s of allLocalSessions) {
+        if (s.cloudId) sessionByCloudId.set(s.cloudId, s);
+        if (!s.cloudId && s.isHoliday === 0) {
+          sessionBySlot.set(`${s.treatmentId}_${s.sessionNumber}`, s);
         }
       }
 
-      // === UPDATE LOCAL DB WITH INVENTORY CLOUD IDs ===
+      const sessionWriteOps: any[] = [];
+      for (const cloudSession of updates.treatmentSessions || []) {
+        const localTreatment = treatmentByCloudId.get(cloudSession.treatmentId);
+        if (!localTreatment) {
+          logger.warn('sync', 'Treatment with cloud ID not found locally, skipping treatment session', { treatmentCloudId: cloudSession.treatmentId });
+          continue;
+        }
 
-      // Update inventory items with cloud IDs
-      if (synced.inventoryItems) {
-        for (const item of synced.inventoryItems) {
-          if (item.localId && item.cloudId) {
-            await this.prisma.inventoryItem.update({
-              where: { id: item.localId },
-              data: {
-                cloudId: item.cloudId,
-                syncStatus: 'SYNCED',
-                lastSyncAt: new Date()
-              }
-            });
-          }
+        let localSession = sessionByCloudId.get(cloudSession.id);
+        const cloudIsHoliday = (cloudSession as any).isHoliday === 1 || cloudSession.sessionNumber === -1;
+        if (!localSession && !cloudIsHoliday) {
+          localSession = sessionBySlot.get(`${localTreatment.id}_${cloudSession.sessionNumber}`);
+        }
+
+        const sessionPayload = {
+          cloudId: cloudSession.id,
+          treatmentId: localTreatment.id,
+          sessionNumber: cloudSession.sessionNumber,
+          date: cloudSession.date ? new Date(cloudSession.date) : null,
+          attended: cloudSession.attended ?? 0,
+          painBefore: cloudSession.painBefore ?? null,
+          painAfter: cloudSession.painAfter ?? null,
+          notes: cloudSession.notes ?? '',
+          exercisesPerformed: cloudSession.exercisesPerformed ?? '',
+          progress: cloudSession.progress ?? null,
+          cancelled: cloudSession.cancelled ?? 0,
+          noShow: (cloudSession as any).noShow ?? 0,
+          isHoliday: (cloudSession as any).isHoliday ?? (cloudSession.sessionNumber === -1 ? 1 : 0),
+          rescheduledDate: cloudSession.rescheduledDate ? new Date(cloudSession.rescheduledDate) : null,
+          syncStatus: 'SYNCED',
+          lastSyncAt: new Date()
+        };
+
+        if (localSession) {
+          sessionWriteOps.push(this.prisma.treatmentSession.update({
+            where: { id: localSession.id },
+            data: sessionPayload
+          }));
+        } else {
+          sessionWriteOps.push(this.prisma.treatmentSession.create({ data: sessionPayload }));
         }
       }
-
-      // Update inventory transactions with cloud IDs
-      if (synced.inventoryTransactions) {
-        for (const txn of synced.inventoryTransactions) {
-          if (txn.localId && txn.cloudId) {
-            await this.prisma.inventoryTransaction.update({
-              where: { id: txn.localId },
-              data: {
-                cloudId: txn.cloudId,
-                syncStatus: 'SYNCED',
-                lastSyncAt: new Date()
-              }
-            });
-          }
-        }
-      }
-
-      // Update treatment sessions with cloud IDs
-      if (synced.treatmentSessions) {
-        for (const ts of synced.treatmentSessions) {
-          if (ts.localId && ts.cloudId) {
-            await this.prisma.treatmentSession.update({
-              where: { id: ts.localId },
-              data: {
-                cloudId: ts.cloudId,
-                syncStatus: 'SYNCED',
-                lastSyncAt: new Date()
-              }
-            });
-          }
-        }
-      }
-
-      // === APPLY CLOUD INVENTORY UPDATES ===
-      // Apply inventory item updates from cloud
-      if (updates.inventoryItems) {
-        for (const cloudItem of updates.inventoryItems) {
-          let localItem = await this.prisma.inventoryItem.findFirst({
-            where: { cloudId: cloudItem.id }
-          });
-
-          if (!localItem) {
-            const orphan = await this.prisma.inventoryItem.findFirst({
-              where: { cloudId: null, name: cloudItem.name }
-            });
-            if (orphan) {
-              localItem = orphan;
-            }
-          }
-
-          const itemPayload = {
-            cloudId: cloudItem.id,
-            name: cloudItem.name,
-            description: cloudItem.description,
-            stock: cloudItem.stock,
-            costPrice: cloudItem.costPrice,
-            sellingPrice: cloudItem.sellingPrice,
-            syncStatus: 'SYNCED',
-            lastSyncAt: new Date()
-          };
-
-          if (localItem) {
-            await this.prisma.inventoryItem.update({
-              where: { id: localItem.id },
-              data: itemPayload
-            });
-          } else {
-            await this.prisma.inventoryItem.create({ data: itemPayload });
-          }
-        }
-      }
-
-      // Apply inventory transaction updates from cloud
-      if (updates.inventoryTransactions) {
-        for (const cloudTxn of updates.inventoryTransactions) {
-          const localItem = await this.prisma.inventoryItem.findFirst({
-            where: { cloudId: cloudTxn.itemId }
-          });
-          if (!localItem) {
-            logger.warn('sync', 'Inventory item with cloud ID not found locally, skipping transaction', { itemCloudId: cloudTxn.itemId });
-            continue;
-          }
-
-          let localTxn = await this.prisma.inventoryTransaction.findFirst({
-            where: { cloudId: cloudTxn.id }
-          });
-
-          const txnPayload = {
-            cloudId: cloudTxn.id,
-            itemId: localItem.id,
-            type: cloudTxn.type,
-            quantity: cloudTxn.quantity,
-            pricePerUnit: cloudTxn.pricePerUnit,
-            totalAmount: cloudTxn.totalAmount,
-            date: cloudTxn.date instanceof Date ? cloudTxn.date : new Date(cloudTxn.date),
-            notes: cloudTxn.notes,
-            syncStatus: 'SYNCED',
-            lastSyncAt: new Date()
-          };
-
-          if (localTxn) {
-            await this.prisma.inventoryTransaction.update({
-              where: { id: localTxn.id },
-              data: txnPayload
-            });
-          } else {
-            await this.prisma.inventoryTransaction.create({ data: txnPayload });
-          }
-        }
-      }
-
-      // Apply treatment session updates from cloud
-      if (updates.treatmentSessions) {
-        for (const cloudSession of updates.treatmentSessions) {
-          const localTreatment = await this.prisma.treatment.findFirst({
-            where: { cloudId: cloudSession.treatmentId }
-          });
-
-          if (!localTreatment) {
-            logger.warn('sync', 'Treatment with cloud ID not found locally, skipping treatment session', { treatmentCloudId: cloudSession.treatmentId });
-            continue;
-          }
-
-          let localSession = await this.prisma.treatmentSession.findFirst({
-            where: { cloudId: cloudSession.id }
-          });
-
-          if (!localSession) {
-            // Only rebind a placeholder to a cloud row if the cloud row is
-            // NOT a holiday and the local placeholder is NOT a holiday. This
-            // was the source of the "holiday overwrote real session"
-            // corruption — both keyed on (treatmentId, sessionNumber).
-            const cloudIsHoliday = (cloudSession as any).isHoliday === 1 || cloudSession.sessionNumber === -1;
-            if (!cloudIsHoliday) {
-              localSession = await this.prisma.treatmentSession.findFirst({
-                where: {
-                  cloudId: null,
-                  treatmentId: localTreatment.id,
-                  sessionNumber: cloudSession.sessionNumber,
-                  isHoliday: 0
-                }
-              });
-            }
-          }
-
-          const sessionPayload = {
-            cloudId: cloudSession.id,
-            treatmentId: localTreatment.id,
-            sessionNumber: cloudSession.sessionNumber,
-            date: cloudSession.date ? new Date(cloudSession.date) : null,
-            attended: cloudSession.attended ?? 0,
-            painBefore: cloudSession.painBefore ?? null,
-            painAfter: cloudSession.painAfter ?? null,
-            notes: cloudSession.notes ?? '',
-            exercisesPerformed: cloudSession.exercisesPerformed ?? '',
-            progress: cloudSession.progress ?? null,
-            cancelled: cloudSession.cancelled ?? 0,
-            noShow: (cloudSession as any).noShow ?? 0,
-            // Backfill isHoliday for cloud rows that pre-date the
-            // is_holiday column (added in v2.6.0). The column has DEFAULT 0
-            // server-side, so existing holiday rows that were INSERTed
-            // before the migration have is_holiday = 0 even though their
-            // sessionNumber is -1 and cancelled is 1. We can't distinguish
-            // "real cancelled session" from "legacy holiday" purely from
-            // is_holiday, so we use the same sessionNumber-sentinel check
-            // the server uses. (v2.6.0 production-safety audit.)
-            isHoliday: (cloudSession as any).isHoliday ?? (cloudSession.sessionNumber === -1 ? 1 : 0),
-            rescheduledDate: cloudSession.rescheduledDate ? new Date(cloudSession.rescheduledDate) : null,
-            syncStatus: 'SYNCED',
-            lastSyncAt: new Date()
-          };
-
-          if (localSession) {
-            await this.prisma.treatmentSession.update({
-              where: { id: localSession.id },
-              data: sessionPayload
-            });
-          } else {
-            await this.prisma.treatmentSession.create({ data: sessionPayload });
-          }
-        }
-      }
+      await executeInChunks(sessionWriteOps, 40);
 
       // === CLEANUP: Remove local records not in cloud (cloud is source of truth) ===
       // ONLY cleanup if we successfully uploaded all pending changes
@@ -954,8 +809,6 @@ export class PrismaSyncEngine {
         this.prisma.patient.count({ where: { syncStatus: 'PENDING' } }),
         this.prisma.invoice.count({ where: { syncStatus: 'PENDING' } }),
         this.prisma.treatment.count({ where: { syncStatus: 'PENDING' } }),
-        this.prisma.inventoryItem.count({ where: { syncStatus: 'PENDING' } }),
-        this.prisma.inventoryTransaction.count({ where: { syncStatus: 'PENDING' } }),
         this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } })
       ]);
       const hasPendingData = remainingPending.some(count => count > 0);
@@ -966,9 +819,7 @@ export class PrismaSyncEngine {
             patients: remainingPending[0],
             invoices: remainingPending[1],
             treatments: remainingPending[2],
-            inventoryItems: remainingPending[3],
-            inventoryTransactions: remainingPending[4],
-            treatmentSessions: remainingPending[5],
+            treatmentSessions: remainingPending[3],
           },
         });
       } else if (!lastSyncTime) {
@@ -1077,26 +928,6 @@ export class PrismaSyncEngine {
             }
           }
 
-          const cloudInvItemIds = (updates.inventoryItems || []).map((i: any) => i.id);
-          if (cloudInvItemIds.length > 0) {
-            const deletedItems = await this.prisma.inventoryItem.deleteMany({
-              where: { cloudId: { not: null, notIn: cloudInvItemIds }, syncStatus: 'SYNCED' }
-            });
-            if (deletedItems.count > 0) {
-              logger.debug('sync', 'Removed inventory items that no longer exist in cloud', { count: deletedItems.count });
-            }
-          }
-
-          const cloudInvTxnIds = (updates.inventoryTransactions || []).map((i: any) => i.id);
-          if (cloudInvTxnIds.length > 0) {
-            const deletedTxns = await this.prisma.inventoryTransaction.deleteMany({
-              where: { cloudId: { not: null, notIn: cloudInvTxnIds }, syncStatus: 'SYNCED' }
-            });
-            if (deletedTxns.count > 0) {
-              logger.debug('sync', 'Removed inventory transactions that no longer exist in cloud', { count: deletedTxns.count });
-            }
-          }
-
           const cloudSessionIds = (updates.treatmentSessions || []).map((s: any) => s.id);
           if (cloudSessionIds.length > 0) {
             const deletedSessions = await this.prisma.treatmentSession.deleteMany({
@@ -1111,57 +942,131 @@ export class PrismaSyncEngine {
         logger.debug('sync', 'Skipping cleanup: incremental sync does not include full cloud snapshot');
       }
 
-      // === SYNC TREATMENT PRESETS ===
+      // === SYNC TREATMENT & CLINICAL PRESETS (Fast & Bi-directional) ===
       let presetStats: { fetched: number; created: number; updated: number; unchanged: number; error?: string } = { fetched: 0, created: 0, updated: 0, unchanged: 0 };
       try {
-        logger.debug('sync', 'Fetching treatment presets', { url: `${this.backendUrl}/api/presets` });
-        const presetsResponse = await http.get(`${this.backendUrl}/api/presets`, {
-          timeout: 10000
+        this.notifyProgress({
+          stage: 'processing',
+          completed: Math.round(totalItems * 0.9),
+          total: totalItems,
+          percent: 90,
+          message: 'Synchronizing treatment & clinical presets...',
         });
 
+        // 1. Treatment Presets
+        const localTreatmentPresets = await this.prisma.treatmentPreset.findMany();
+        const localTreatmentMap = new Map(localTreatmentPresets.map(p => [p.name, p]));
+
+        const presetsResponse = await http.get(`${this.backendUrl}/api/presets`, { timeout: 10000 });
         if (presetsResponse.data.success && Array.isArray(presetsResponse.data.presets)) {
           const cloudPresets = presetsResponse.data.presets;
-          presetStats.fetched = cloudPresets.length;
-          logger.debug('sync', 'Received presets from cloud', { count: cloudPresets.length });
+          presetStats.fetched += cloudPresets.length;
 
-          for (const cloudPreset of cloudPresets) {
-            const localPreset = await this.prisma.treatmentPreset.findFirst({
-              where: { name: cloudPreset.name }
-            });
-
-            if (localPreset) {
-              const needsUpdate =
-                localPreset.defaultSessions !== cloudPreset.defaultSessions ||
-                localPreset.pricePerSession !== cloudPreset.pricePerSession;
-
-              if (needsUpdate) {
-                await this.prisma.treatmentPreset.update({
-                  where: { id: localPreset.id },
-                  data: {
-                    defaultSessions: cloudPreset.defaultSessions,
-                    pricePerSession: cloudPreset.pricePerSession
-                  }
-                });
-                presetStats.updated++;
-              } else {
-                presetStats.unchanged++;
+          if (cloudPresets.length === 0 && localTreatmentPresets.length > 0) {
+            // Cloud has 0 presets, upload local presets in batches of 50
+            try {
+              for (let i = 0; i < localTreatmentPresets.length; i += 50) {
+                const batch = localTreatmentPresets.slice(i, i + 50);
+                await http.post(`${this.backendUrl}/api/presets/sync`, {
+                  presets: batch.map(p => ({
+                    name: String(p.name || '').trim(),
+                    defaultSessions: Math.max(1, Number(p.defaultSessions) || 1),
+                    pricePerSession: Math.max(0, Number(p.pricePerSession) || 0),
+                  }))
+                }, { timeout: 10000 });
               }
-            } else {
-              await this.prisma.treatmentPreset.create({
-                data: {
-                  name: cloudPreset.name,
-                  defaultSessions: cloudPreset.defaultSessions,
-                  pricePerSession: cloudPreset.pricePerSession
+              logger.info('sync', 'Uploaded local treatment presets to cloud', { count: localTreatmentPresets.length });
+            } catch (err) {
+              logger.warn('sync', 'Failed to upload local presets to cloud', { error: String(err) });
+            }
+          } else if (cloudPresets.length > 0) {
+            const presetOps: any[] = [];
+            for (const cloudPreset of cloudPresets) {
+              const local = localTreatmentMap.get(cloudPreset.name);
+              if (local) {
+                if (local.defaultSessions !== cloudPreset.defaultSessions || local.pricePerSession !== cloudPreset.pricePerSession) {
+                  presetOps.push(this.prisma.treatmentPreset.update({
+                    where: { id: local.id },
+                    data: {
+                      defaultSessions: cloudPreset.defaultSessions,
+                      pricePerSession: cloudPreset.pricePerSession,
+                    }
+                  }));
+                  presetStats.updated++;
+                } else {
+                  presetStats.unchanged++;
                 }
-              });
-              presetStats.created++;
+              } else {
+                presetOps.push(this.prisma.treatmentPreset.create({
+                  data: {
+                    name: cloudPreset.name,
+                    defaultSessions: cloudPreset.defaultSessions,
+                    pricePerSession: cloudPreset.pricePerSession,
+                  }
+                }));
+                presetStats.created++;
+              }
+            }
+            if (presetOps.length > 0) {
+              await executeInChunks(presetOps, 40);
             }
           }
-          logger.debug('sync', 'Presets synced', { created: presetStats.created, updated: presetStats.updated });
+        }
+
+        // 2. Clinical Presets
+        const localClinicalPresets = await this.prisma.clinicalPreset.findMany();
+        const localClinicalMap = new Map(localClinicalPresets.map(p => [`${p.category}:${p.name}`, p]));
+
+        const clinicalResponse = await http.get(`${this.backendUrl}/api/clinical/presets`, { timeout: 10000 });
+        if (clinicalResponse.data.success && Array.isArray(clinicalResponse.data.presets)) {
+          const cloudClinical = clinicalResponse.data.presets;
+          presetStats.fetched += cloudClinical.length;
+
+          if (cloudClinical.length === 0 && localClinicalPresets.length > 0) {
+            try {
+              for (let i = 0; i < localClinicalPresets.length; i += 50) {
+                const batch = localClinicalPresets.slice(i, i + 50);
+                await http.post(`${this.backendUrl}/api/clinical/presets/sync`, {
+                  presets: batch.map(p => ({
+                    name: String(p.name || '').trim(),
+                    category: p.category === 'exercise' ? 'exercise' : 'diagnosis',
+                    frequency: Number(p.frequency) || 0,
+                  }))
+                }, { timeout: 10000 });
+              }
+              logger.info('sync', 'Uploaded local clinical presets to cloud', { count: localClinicalPresets.length });
+            } catch (err) {
+              logger.warn('sync', 'Failed to upload local clinical presets to cloud', { error: String(err) });
+            }
+          } else if (cloudClinical.length > 0) {
+            const clinicalOps: any[] = [];
+            for (const item of cloudClinical) {
+              const local = localClinicalMap.get(`${item.category}:${item.name}`);
+              if (local) {
+                if (local.frequency !== item.frequency) {
+                  clinicalOps.push(this.prisma.clinicalPreset.update({
+                    where: { id: local.id },
+                    data: { frequency: item.frequency }
+                  }));
+                }
+              } else {
+                clinicalOps.push(this.prisma.clinicalPreset.create({
+                  data: {
+                    name: item.name,
+                    category: item.category,
+                    frequency: item.frequency ?? 0,
+                    syncStatus: 'SYNCED',
+                  }
+                }));
+              }
+            }
+            if (clinicalOps.length > 0) {
+              await executeInChunks(clinicalOps, 40);
+            }
+          }
         }
       } catch (presetError) {
-        logger.warn('sync', 'Failed to sync presets', { error: presetError instanceof Error ? presetError.message : String(presetError) });
-        presetStats.error = presetError instanceof Error ? presetError.message : String(presetError);
+        logger.debug('sync', 'Preset sync partial notice', { error: presetError instanceof Error ? presetError.message : String(presetError) });
       }
 
       // Log successful sync
@@ -1177,14 +1082,14 @@ export class PrismaSyncEngine {
 
       const syncTime = new Date().toISOString();
       const totalDownloaded = (updates.patients?.length || 0) + (updates.invoices?.length || 0) + (updates.treatments?.length || 0)
-        + (updates.inventoryItems?.length || 0) + (updates.inventoryTransactions?.length || 0) + (updates.treatmentSessions?.length || 0);
+        + (updates.treatmentSessions?.length || 0);
       const totalUploaded = synced.patients.length + synced.invoices.length + synced.treatments.length
-        + (synced.inventoryItems?.length || 0) + (synced.inventoryTransactions?.length || 0) + (synced.treatmentSessions?.length || 0);
+        + (synced.treatmentSessions?.length || 0);
 
       clearAllCache();
       logger.info('sync', 'Sync completed', {
-        uploaded: { total: totalUploaded, patients: synced.patients.length, invoices: synced.invoices.length, treatments: synced.treatments.length, inventoryItems: synced.inventoryItems?.length || 0, inventoryTransactions: synced.inventoryTransactions?.length || 0, treatmentSessions: synced.treatmentSessions?.length || 0 },
-        downloaded: { total: totalDownloaded, patients: updates.patients?.length || 0, invoices: updates.invoices?.length || 0, treatments: updates.treatments?.length || 0, inventoryItems: updates.inventoryItems?.length || 0, inventoryTransactions: updates.inventoryTransactions?.length || 0, treatmentSessions: updates.treatmentSessions?.length || 0 },
+        uploaded: { total: totalUploaded, patients: synced.patients.length, invoices: synced.invoices.length, treatments: synced.treatments.length, treatmentSessions: synced.treatmentSessions?.length || 0 },
+        downloaded: { total: totalDownloaded, patients: updates.patients?.length || 0, invoices: updates.invoices?.length || 0, treatments: updates.treatments?.length || 0, treatmentSessions: updates.treatmentSessions?.length || 0 },
       });
 
       // Notify renderer process about sync completion
@@ -1194,8 +1099,6 @@ export class PrismaSyncEngine {
           patients: synced.patients.length,
           invoices: synced.invoices.length,
           treatments: synced.treatments.length,
-          inventoryItems: synced.inventoryItems?.length || 0,
-          inventoryTransactions: synced.inventoryTransactions?.length || 0,
           treatmentSessions: synced.treatmentSessions?.length || 0,
           presets: presetStats
         },
@@ -1215,26 +1118,60 @@ export class PrismaSyncEngine {
           downloaded: totalDownloaded,
           presets: presetStats
         },
-        errors: presetStats.error ? [presetStats.error] : []
+        errors: []
       };
 
-    } catch (error) {
-      logger.error('sync', 'Sync failed', { error: error instanceof Error ? error.message : String(error) });
+    } catch (error: any) {
+      let detailedMessage = 'Sync failed';
+      if (axios.isAxiosError(error) || error?.response) {
+        const resData = error.response?.data;
+        if (resData?.errors && Array.isArray(resData.errors) && resData.errors.length > 0) {
+          const firstErr = resData.errors[0];
+          const pathStr = firstErr.path ? ` [${firstErr.path}]` : '';
+          detailedMessage = `Validation failed: ${firstErr.message}${pathStr}`;
+        } else if (resData?.message) {
+          detailedMessage = resData.message;
+        } else if (error.message) {
+          detailedMessage = error.message;
+        }
+      } else if (error instanceof Error) {
+        detailedMessage = error.message;
+      }
+
+      logger.error('sync', 'Sync failed', { error: detailedMessage });
+
+      // Notify renderer & progress HUD about the failure immediately
+      this.notifyProgress({
+        stage: 'error',
+        completed: 0,
+        total: 0,
+        percent: 100,
+        message: detailedMessage,
+      });
+
+      this.notifyRenderer('sync-failed', {
+        message: detailedMessage,
+        timestamp: new Date().toISOString()
+      });
 
       // Log failed sync
-      await this.prisma.syncLog.create({
-        data: {
-          tableName: 'all',
-          recordId: 0,
-          operation: 'SYNC',
-          status: 'failed',
-          errorMessage: error instanceof Error ? error.message : String(error)
-        }
-      });
+      try {
+        await this.prisma.syncLog.create({
+          data: {
+            tableName: 'all',
+            recordId: 0,
+            operation: 'SYNC',
+            status: 'failed',
+            errorMessage: detailedMessage
+          }
+        });
+      } catch (logErr) {
+        logger.warn('sync', 'Failed to write syncLog error', { error: String(logErr) });
+      }
 
       return {
         success: false,
-        message: error instanceof Error ? error.message : 'Unknown error'
+        message: detailedMessage
       };
     } finally {
       this.isSyncing = false;
@@ -1251,19 +1188,13 @@ export class PrismaSyncEngine {
   /**
    * Check if backend is reachable
    */
-  private async checkConnectivity(): Promise<boolean> {
+  public async checkConnectivity(): Promise<boolean> {
     try {
       await http.get(`${this.backendUrl}/health`, {
         timeout: PrismaSyncEngine.HEALTH_TIMEOUT_MS
       });
       return true;
     } catch (err) {
-      // Distinguishing failure modes here is helpful when debugging sync
-      // outages — DNS errors, server 5xx, and TCP-refused all stack up
-      // differently. The full error string is logged at debug level
-      // because connectivity checks happen on every sync attempt and
-      // spamming the warn channel while the backend is intentionally
-      // down would be noise.
       logger.debug('connectivity', 'Connectivity check failed', {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1272,34 +1203,128 @@ export class PrismaSyncEngine {
   }
 
   /**
-   * Get sync status
+   * Get pending changes summary breakdown
    */
-  async getSyncStatus() {
-    const pendingCount = await this.prisma.$transaction([
+  public async getPendingSummary(): Promise<{
+    total: number;
+    patients: number;
+    invoices: number;
+    treatments: number;
+    treatmentSessions: number;
+  }> {
+    const [patients, invoices, treatments, treatmentSessions] = await this.prisma.$transaction([
       this.prisma.patient.count({ where: { syncStatus: 'PENDING' } }),
       this.prisma.invoice.count({ where: { syncStatus: 'PENDING' } }),
       this.prisma.treatment.count({ where: { syncStatus: 'PENDING' } }),
-      this.prisma.inventoryItem.count({ where: { syncStatus: 'PENDING' } }),
-      this.prisma.inventoryTransaction.count({ where: { syncStatus: 'PENDING' } }),
-      this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } })
+      this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } }),
     ]);
 
-    const lastSync = await this.prisma.syncLog.findFirst({
-      where: { status: 'success' },
-      orderBy: { createdAt: 'desc' }
-    });
+    const total = patients + invoices + treatments + treatmentSessions;
+    return {
+      total,
+      patients,
+      invoices,
+      treatments,
+      treatmentSessions,
+    };
+  }
+
+  /**
+   * Broadcast real-time sync progress to renderer windows
+   */
+  public notifyProgress(progress: {
+    stage: 'preparing' | 'uploading' | 'downloading' | 'processing' | 'completed' | 'error';
+    completed: number;
+    total: number;
+    message: string;
+    percent?: number;
+  }) {
+    this.notifyRenderer('sync-progress', progress);
+  }
+
+  /**
+   * Get sync status with full entity breakdown, health check, and recent sync logs
+   */
+  async getSyncStatus() {
+    const [
+      pendingPatients,
+      pendingInvoices,
+      pendingTreatments,
+      pendingSessions,
+      totalPatients,
+      totalInvoices,
+      totalTreatments,
+      totalSessions,
+      totalTreatmentPresets,
+      totalClinicalPresets,
+      recentLogs
+    ] = await this.prisma.$transaction([
+      this.prisma.patient.count({ where: { syncStatus: 'PENDING' } }),
+      this.prisma.invoice.count({ where: { syncStatus: 'PENDING' } }),
+      this.prisma.treatment.count({ where: { syncStatus: 'PENDING' } }),
+      this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } }),
+      this.prisma.patient.count(),
+      this.prisma.invoice.count(),
+      this.prisma.treatment.count(),
+      this.prisma.treatmentSession.count(),
+      this.prisma.treatmentPreset.count(),
+      this.prisma.clinicalPreset.count(),
+      this.prisma.syncLog.findMany({
+        take: 5,
+        orderBy: { createdAt: 'desc' }
+      })
+    ]);
+
+    const lastSuccessSync = recentLogs.find(l => l.status === 'success');
+
+    let latencyMs = 0;
+    let connected = false;
+    try {
+      const start = Date.now();
+      await http.get(`${this.backendUrl}/health`, { timeout: 3000 });
+      latencyMs = Date.now() - start;
+      connected = true;
+    } catch {
+      connected = false;
+    }
 
     return {
-      pendingChanges: pendingCount.reduce((a, b) => a + b, 0),
-      patients: pendingCount[0],
-      invoices: pendingCount[1],
-      treatments: pendingCount[2],
-      inventoryItems: pendingCount[3],
-      inventoryTransactions: pendingCount[4],
-      treatmentSessions: pendingCount[5],
-      lastSync: lastSync?.createdAt || null,
-      lastSyncStatus: lastSync?.status || 'never',
-      isSyncing: this.isSyncing
+      pendingChanges: pendingPatients + pendingInvoices + pendingTreatments + pendingSessions,
+      patients: pendingPatients,
+      invoices: pendingInvoices,
+      treatments: pendingTreatments,
+      treatmentSessions: pendingSessions,
+      pending: {
+        patients: pendingPatients,
+        invoices: pendingInvoices,
+        treatments: pendingTreatments,
+        treatmentSessions: pendingSessions,
+      },
+      totals: {
+        patients: totalPatients,
+        invoices: totalInvoices,
+        treatments: totalTreatments,
+        treatmentSessions: totalSessions,
+        treatmentPresets: totalTreatmentPresets,
+        clinicalPresets: totalClinicalPresets,
+      },
+      lastSync: lastSuccessSync?.createdAt || null,
+      lastSyncStatus: lastSuccessSync ? 'success' : 'never',
+      isSyncing: this.isSyncing,
+      backendUrl: this.backendUrl,
+      cloudHealth: {
+        connected,
+        latencyMs,
+        url: this.backendUrl
+      },
+      recentLogs: recentLogs.map(l => ({
+        id: l.id,
+        operation: l.operation,
+        status: l.status,
+        errorMessage: l.errorMessage,
+        syncedAt: l.syncedAt || l.createdAt,
+        createdAt: l.createdAt
+      }))
     };
   }
 

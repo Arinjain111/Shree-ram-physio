@@ -83,7 +83,6 @@ const DatabaseFind = () => {
   const handleSyncNow = async () => {
     const ok = await syncNow();
     if (ok) {
-      await loadInvoices();
       showToast('success', 'Data synced successfully');
     }
   };

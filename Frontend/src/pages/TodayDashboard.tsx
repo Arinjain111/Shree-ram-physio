@@ -61,6 +61,7 @@ interface CalendarMonthSession {
 
 interface SessionStats {
   today: number;
+  todayTreatments?: number;
   overdue: number;
   upcoming: number;
   noShow: number;
@@ -260,25 +261,133 @@ export default function TodayDashboard() {
     );
   }, [sessions, searchQuery]);
 
-  const handleQuickAttended = async (s: DashboardSession) => {
+  // Group sessions by patient visit (patientId + date)
+  const patientVisits = useMemo(() => {
+    const map = new Map<string, {
+      key: string;
+      patientId?: number;
+      patientName: string;
+      patientPhone?: string | null;
+      patientUhid?: string | null;
+      patientGender?: string | null;
+      patientAge?: number | null;
+      date: string | null;
+      invoiceNumbers: string[];
+      sessions: DashboardSession[];
+      allAttended: boolean;
+      partiallyAttended: boolean;
+      allNoShow: boolean;
+      allCancelled: boolean;
+      allHoliday: boolean;
+      hasPending: boolean;
+      status: { label: string; cls: string };
+    }>();
+
+    for (const s of filteredSessions) {
+      const pId = s.patientId ?? 0;
+      const dateKey = s.date || 'unscheduled';
+      const groupKey = `${pId}_${dateKey}`;
+
+      if (!map.has(groupKey)) {
+        map.set(groupKey, {
+          key: groupKey,
+          patientId: s.patientId,
+          patientName: s.patientName || 'Unknown Patient',
+          patientPhone: s.patientPhone,
+          patientUhid: s.patientUhid,
+          patientGender: s.patientGender,
+          patientAge: s.patientAge,
+          date: s.date,
+          invoiceNumbers: s.invoiceNumber ? [s.invoiceNumber] : [],
+          sessions: [s],
+          allAttended: false,
+          partiallyAttended: false,
+          allNoShow: false,
+          allCancelled: false,
+          allHoliday: false,
+          hasPending: true,
+          status: { label: 'Pending', cls: 'bg-amber-100 text-amber-800 border border-amber-200' }
+        });
+      } else {
+        const group = map.get(groupKey)!;
+        group.sessions.push(s);
+        if (s.invoiceNumber && !group.invoiceNumbers.includes(s.invoiceNumber)) {
+          group.invoiceNumbers.push(s.invoiceNumber);
+        }
+      }
+    }
+
+    const groups = [];
+    for (const group of map.values()) {
+      const attendedCount = group.sessions.filter(s => s.attended === 1).length;
+      const noShowCount = group.sessions.filter(s => s.noShow === 1).length;
+      const cancelledCount = group.sessions.filter(s => s.cancelled === 1).length;
+      const holidayCount = group.sessions.filter(s => s.isHoliday === 1).length;
+      const total = group.sessions.length;
+
+      const allAttended = attendedCount === total && total > 0;
+      const partiallyAttended = attendedCount > 0 && attendedCount < total;
+      const allNoShow = noShowCount === total && total > 0;
+      const allCancelled = cancelledCount === total && total > 0;
+      const allHoliday = holidayCount === total && total > 0;
+      const hasPending = group.sessions.some(s => s.attended === 0 && s.noShow === 0 && s.cancelled === 0 && s.isHoliday === 0);
+
+      let status = { label: 'Pending', cls: 'bg-amber-100 text-amber-800 border border-amber-200' };
+      if (allAttended) {
+        status = { label: 'Attended', cls: 'bg-emerald-100 text-emerald-800 border border-emerald-200' };
+      } else if (partiallyAttended) {
+        status = { label: `${attendedCount}/${total} Attended`, cls: 'bg-teal-100 text-teal-800 border border-teal-200' };
+      } else if (allHoliday) {
+        status = { label: 'Holiday', cls: 'bg-purple-100 text-purple-800 border border-purple-200' };
+      } else if (allNoShow) {
+        status = { label: 'No-show', cls: 'bg-orange-100 text-orange-800 border border-orange-200' };
+      } else if (allCancelled) {
+        status = { label: 'Cancelled', cls: 'bg-rose-100 text-rose-800 border border-rose-200' };
+      }
+
+      group.allAttended = allAttended;
+      group.partiallyAttended = partiallyAttended;
+      group.allNoShow = allNoShow;
+      group.allCancelled = allCancelled;
+      group.allHoliday = allHoliday;
+      group.hasPending = hasPending;
+      group.status = status;
+
+      groups.push(group);
+    }
+
+    return groups;
+  }, [filteredSessions]);
+
+  // Mark ALL treatments for this patient on this date as attended in one click
+  const handleMarkPatientAttended = async (visit: typeof patientVisits[0]) => {
+    if (!visit.patientId || !visit.date) {
+      showToast('error', 'Patient ID or date missing');
+      return;
+    }
     try {
-      const r = await ipcRenderer.invoke('mark-session-attended', s.id, null, null);
+      const r = await ipcRenderer.invoke('mark-patient-date-attended', visit.patientId, visit.date);
       if (r.success) {
-        showToast('success', `Session ${s.sessionNumber} marked attended`);
+        showToast('success', `Marked attendance for all ${r.count} treatment${r.count === 1 ? '' : 's'} of ${visit.patientName}`);
         setRefreshKey(k => k + 1);
       } else {
-        showToast('error', r.error || 'Failed to mark attended');
+        showToast('error', r.error || 'Failed to mark attendance');
       }
     } catch {
-      showToast('error', 'Failed to mark attended');
+      showToast('error', 'Failed to mark attendance');
     }
   };
 
-  const handleMarkNoShow = async (s: DashboardSession) => {
+  // Mark ALL treatments for this patient on this date as no-show
+  const handleMarkPatientNoShow = async (visit: typeof patientVisits[0]) => {
+    if (!visit.patientId || !visit.date) {
+      showToast('error', 'Patient ID or date missing');
+      return;
+    }
     try {
-      const r = await ipcRenderer.invoke('mark-session-no-show', s.id);
+      const r = await ipcRenderer.invoke('mark-patient-date-no-show', visit.patientId, visit.date);
       if (r.success) {
-        showToast('success', `Session ${s.sessionNumber} marked as no-show`);
+        showToast('success', `Marked all treatments for ${visit.patientName} as no-show`);
         setRefreshKey(k => k + 1);
       } else {
         showToast('error', r.error || 'Failed to mark no-show');
@@ -373,11 +482,36 @@ export default function TodayDashboard() {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         {/* Executive Stats Summary */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          <StatCard label="Today's Bookings" value={stats?.today ?? 0} color="indigo" subtitle="Scheduled for today" />
-          <StatCard label="Upcoming (14d)" value={stats?.upcoming ?? 0} color="emerald" subtitle="Next 14 days" />
-          <StatCard label="Overdue" value={stats?.overdue ?? 0} color="rose" subtitle="Missed check-in" />
-          <StatCard label="Attendance Rate" value={`${stats?.completionRate ?? 0}%`} color="emerald" subtitle="Patients showed up" />
-          <StatCard label="No-Show Rate" value={`${stats?.noShowRate ?? 0}%`} color="orange" subtitle="Missed without leave" />
+          <StatCard 
+            label="Today's Bookings" 
+            value={stats?.today ?? 0} 
+            color="indigo" 
+            subtitle={stats?.todayTreatments ? `${stats.todayTreatments} treatments scheduled` : 'Scheduled for today'} 
+          />
+          <StatCard 
+            label="Upcoming (14d)" 
+            value={stats?.upcoming ?? 0} 
+            color="emerald" 
+            subtitle="Next 14 days visits" 
+          />
+          <StatCard 
+            label="Overdue" 
+            value={stats?.overdue ?? 0} 
+            color="rose" 
+            subtitle="Missed check-in" 
+          />
+          <StatCard 
+            label="Attendance Rate" 
+            value={`${stats?.completionRate ?? 0}%`} 
+            color="emerald" 
+            subtitle="Patient visits attended" 
+          />
+          <StatCard 
+            label="No-Show Rate" 
+            value={`${stats?.noShowRate ?? 0}%`} 
+            color="orange" 
+            subtitle="Missed without leave" 
+          />
         </div>
 
         {/* Main Command Center: 2-Column Responsive Layout */}
@@ -434,7 +568,7 @@ export default function TodayDashboard() {
 
                 {/* Queue Count */}
                 <div className="text-xs font-semibold text-slate-500">
-                  {filteredSessions.length} patient{filteredSessions.length === 1 ? '' : 's'} in queue
+                  {patientVisits.length} patient{patientVisits.length === 1 ? '' : 's'} in queue ({filteredSessions.length} treatment{filteredSessions.length === 1 ? '' : 's'})
                 </div>
               </div>
 
@@ -464,134 +598,208 @@ export default function TodayDashboard() {
               <div className="flex justify-center py-20 bg-white rounded-2xl border border-slate-200/80">
                 <div className="w-7 h-7 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
               </div>
-            ) : filteredSessions.length === 0 ? (
+            ) : patientVisits.length === 0 ? (
               <div className="bg-white rounded-2xl border border-slate-200/80 p-12 text-center">
                 <div className="w-14 h-14 bg-indigo-50 text-indigo-500 rounded-full flex items-center justify-center mx-auto mb-3">
                   <CalendarDaysIcon className="w-7 h-7" />
                 </div>
                 <h3 className="text-base font-bold text-slate-800 mb-1">
-                  {searchQuery ? 'No matching patients found' : tab === 'today' ? 'No sessions scheduled for today' : tab === 'custom' ? `No sessions on ${selectedCustomDate}` : `No ${tab} sessions`}
+                  {searchQuery ? 'No matching patients found' : tab === 'today' ? 'No patient appointments scheduled for today' : tab === 'custom' ? `No appointments on ${selectedCustomDate}` : `No ${tab} appointments`}
                 </h3>
                 <p className="text-xs text-slate-500 max-w-sm mx-auto">
                   {searchQuery ? 'Try searching with a different name or phone number.' : 'Select a date on the mini-calendar or generate new treatment invoices.'}
                 </p>
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {filteredSessions.map(s => {
-                  const status = sessionStatusBadge(s);
-                  const formattedDate = s.date
-                    ? new Date(s.date + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })
+              <div className="space-y-3">
+                {patientVisits.map(visit => {
+                  const formattedDate = visit.date
+                    ? new Date(visit.date + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })
                     : 'Unscheduled';
 
                   return (
                     <div
-                      key={s.id}
-                      className="bg-white border border-slate-200/80 hover:border-slate-300 rounded-2xl p-4 shadow-2xs hover:shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      key={visit.key}
+                      className="bg-white border border-slate-200/80 hover:border-slate-300 rounded-2xl p-4 shadow-2xs hover:shadow-xs transition-all space-y-3"
                     >
-                      {/* Left: Patient Avatar & Details */}
-                      <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                        <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center font-bold text-indigo-700 text-sm shrink-0">
-                          {s.patientName ? s.patientName.charAt(0).toUpperCase() : <UserIcon className="w-5 h-5 text-indigo-400" />}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 mb-0.5">
-                            <button
-                              onClick={() => handleOpenPatient(s.patientId)}
-                              className="font-bold text-slate-900 hover:text-indigo-600 transition-colors truncate text-left text-sm"
-                            >
-                              {s.patientName || 'Unknown Patient'}
-                            </button>
-                            <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${status.cls}`}>
-                              {status.label}
-                            </span>
+                      {/* Top Row: Patient Info & Action Buttons */}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        {/* Left: Patient Avatar & Details */}
+                        <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                          <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center font-bold text-indigo-700 text-sm shrink-0">
+                            {visit.patientName ? visit.patientName.charAt(0).toUpperCase() : <UserIcon className="w-5 h-5 text-indigo-400" />}
                           </div>
-                          
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
-                            <span className="font-semibold text-slate-700">{s.treatmentName}</span>
-                            <span className="w-1 h-1 rounded-full bg-slate-300" />
-                            <span>Session {s.sessionNumber === -1 ? 'Holiday' : s.sessionNumber}{s.totalSessions ? ` of ${s.totalSessions}` : ''}</span>
-                            {s.invoiceNumber && (
-                              <>
-                                <span className="w-1 h-1 rounded-full bg-slate-300" />
-                                <span className="font-mono text-slate-400">INV #{s.invoiceNumber}</span>
-                              </>
-                            )}
-                            {s.patientPhone && (
-                              <>
-                                <span className="w-1 h-1 rounded-full bg-slate-300" />
-                                <span>{s.patientPhone}</span>
-                              </>
-                            )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 mb-0.5">
+                              <button
+                                onClick={() => handleOpenPatient(visit.patientId)}
+                                className="font-bold text-slate-900 hover:text-indigo-600 transition-colors truncate text-left text-sm"
+                              >
+                                {visit.patientName}
+                              </button>
+                              <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${visit.status.cls}`}>
+                                {visit.status.label}
+                              </span>
+                            </div>
+                            
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                              {visit.patientPhone && <span>{visit.patientPhone}</span>}
+                              {visit.patientUhid && (
+                                <>
+                                  <span className="w-1 h-1 rounded-full bg-slate-300" />
+                                  <span className="font-mono text-slate-500">{visit.patientUhid}</span>
+                                </>
+                              )}
+                              {visit.invoiceNumbers.length > 0 && (
+                                <>
+                                  <span className="w-1 h-1 rounded-full bg-slate-300" />
+                                  <span className="font-mono text-slate-400">
+                                    INV #{visit.invoiceNumbers.join(', #')}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Right: Date & 1-Click Patient Attendance Actions */}
+                        <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                          <div className="text-right hidden md:block mr-1">
+                            <div className="text-xs font-bold text-slate-700">{formattedDate}</div>
+                            <div className="text-[11px] font-medium text-slate-400">
+                              {visit.sessions.length} treatment{visit.sessions.length === 1 ? '' : 's'}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            {/* 1-Click Mark All Treatments Attended */}
+                            <button
+                              onClick={() => handleMarkPatientAttended(visit)}
+                              disabled={visit.allAttended || visit.allHoliday}
+                              className={`px-3.5 py-1.5 text-xs font-semibold rounded-xl border transition-all flex items-center gap-1.5 ${
+                                visit.allAttended
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 opacity-70 cursor-not-allowed'
+                                  : visit.allHoliday
+                                  ? 'bg-slate-50 text-slate-400 border-slate-200 opacity-50 cursor-not-allowed'
+                                  : 'bg-emerald-600 text-white hover:bg-emerald-500 border-emerald-600 shadow-2xs active:scale-95'
+                              }`}
+                              title={visit.allAttended ? 'All treatments attended' : 'Mark patient attendance for all scheduled treatments'}
+                            >
+                              <CheckIcon className="w-3.5 h-3.5" />
+                              {visit.allAttended ? 'Attended' : 'Mark Attended'}
+                            </button>
+
+                            {/* Mark All No-Show */}
+                            <button
+                              onClick={() => handleMarkPatientNoShow(visit)}
+                              disabled={visit.allHoliday || visit.allNoShow || visit.allAttended || visit.allCancelled}
+                              className="px-3 py-1.5 text-xs font-semibold text-orange-700 bg-orange-50 border border-orange-200/80 hover:bg-orange-100 rounded-xl transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                              title="Mark patient as no-show for all treatments"
+                            >
+                              No-show
+                            </button>
+
+                            {/* Log Details Modal */}
+                            <button
+                              onClick={() => {
+                                const s = visit.sessions[0];
+                                if (s) {
+                                  setEditingSession({
+                                    session: {
+                                      id: s.id,
+                                      treatmentId: s.treatmentId || 0,
+                                      sessionNumber: s.sessionNumber,
+                                      date: s.date,
+                                      attended: s.attended,
+                                      painBefore: s.painBefore,
+                                      painAfter: s.painAfter,
+                                      notes: s.notes,
+                                      exercisesPerformed: '',
+                                      progress: s.progress || null,
+                                      rescheduledDate: null,
+                                      cancelled: s.cancelled,
+                                      noShow: s.noShow,
+                                      isHoliday: s.isHoliday,
+                                      syncStatus: (s.syncStatus as any) || 'SYNCED',
+                                      createdAt: new Date().toISOString(),
+                                      updatedAt: new Date().toISOString(),
+                                    },
+                                    treatmentName: s.treatmentName || 'Treatment',
+                                  });
+                                }
+                              }}
+                              className="px-2.5 py-1.5 text-xs font-semibold text-slate-600 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-xl transition-colors"
+                              title="Open session log modal"
+                            >
+                              Log Details
+                            </button>
                           </div>
                         </div>
                       </div>
 
-                      {/* Right: Date & 1-Click Action Buttons */}
-                      <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
-                        <div className="text-right hidden md:block">
-                          <div className="text-xs font-bold text-slate-700">{formattedDate}</div>
-                          {s.painBefore !== null && (
-                            <div className="text-[10px] font-semibold text-emerald-600">
-                              Pain: {s.painBefore} → {s.painAfter}
-                            </div>
-                          )}
-                        </div>
+                      {/* Bottom Row: Prescribed Treatments Chips with Individual Status */}
+                      <div className="pt-2 border-t border-slate-100">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-slate-400 mr-1">Treatments:</span>
+                          {visit.sessions.map(s => {
+                            const isSessAttended = s.attended === 1;
+                            const isSessHoliday = s.isHoliday === 1;
+                            const isSessNoShow = s.noShow === 1;
+                            const isSessCancelled = s.cancelled === 1;
 
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            onClick={() => handleQuickAttended(s)}
-                            disabled={s.attended === 1 || s.isHoliday === 1}
-                            className={`px-3 py-1.5 text-xs font-semibold rounded-xl border transition-all flex items-center gap-1 ${
-                              s.attended === 1
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 opacity-60 cursor-not-allowed'
-                                : s.isHoliday === 1
-                                ? 'bg-slate-50 text-slate-400 border-slate-200 opacity-50 cursor-not-allowed'
-                                : 'bg-emerald-600 text-white hover:bg-emerald-500 border-emerald-600 shadow-2xs'
-                            }`}
-                            title={s.isHoliday === 1 ? 'Holiday/leave rows cannot be marked attended' : 'Mark patient as attended'}
-                          >
-                            <CheckIcon className="w-3.5 h-3.5" />
-                            {s.attended === 1 ? 'Attended' : 'Mark Attended'}
-                          </button>
-
-                          <button
-                            onClick={() => handleMarkNoShow(s)}
-                            disabled={s.isHoliday === 1 || s.noShow === 1 || s.attended === 1 || s.cancelled === 1}
-                            className="px-3 py-1.5 text-xs font-semibold text-orange-700 bg-orange-50 border border-orange-200/80 hover:bg-orange-100 rounded-xl transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                            title={s.isHoliday === 1 ? 'Holiday/leave rows cannot be marked no-show' : 'Mark as no-show'}
-                          >
-                            No-show
-                          </button>
-
-                          <button
-                            onClick={() => setEditingSession({
-                              session: {
-                                id: s.id,
-                                treatmentId: s.treatmentId || 0,
-                                sessionNumber: s.sessionNumber,
-                                date: s.date,
-                                attended: s.attended,
-                                painBefore: s.painBefore,
-                                painAfter: s.painAfter,
-                                notes: s.notes,
-                                exercisesPerformed: '',
-                                progress: s.progress || null,
-                                rescheduledDate: null,
-                                cancelled: s.cancelled,
-                                noShow: s.noShow,
-                                isHoliday: s.isHoliday,
-                                syncStatus: (s.syncStatus as any) || 'SYNCED',
-                                createdAt: new Date().toISOString(),
-                                updatedAt: new Date().toISOString(),
-                              },
-                              treatmentName: s.treatmentName || 'Treatment',
-                            })}
-                            className="px-2.5 py-1.5 text-xs font-semibold text-slate-600 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-xl transition-colors"
-                            title="Open full session log modal"
-                          >
-                            Log Details
-                          </button>
+                            return (
+                              <button
+                                key={s.id}
+                                type="button"
+                                onClick={() => setEditingSession({
+                                  session: {
+                                    id: s.id,
+                                    treatmentId: s.treatmentId || 0,
+                                    sessionNumber: s.sessionNumber,
+                                    date: s.date,
+                                    attended: s.attended,
+                                    painBefore: s.painBefore,
+                                    painAfter: s.painAfter,
+                                    notes: s.notes,
+                                    exercisesPerformed: '',
+                                    progress: s.progress || null,
+                                    rescheduledDate: null,
+                                    cancelled: s.cancelled,
+                                    noShow: s.noShow,
+                                    isHoliday: s.isHoliday,
+                                    syncStatus: (s.syncStatus as any) || 'SYNCED',
+                                    createdAt: new Date().toISOString(),
+                                    updatedAt: new Date().toISOString(),
+                                  },
+                                  treatmentName: s.treatmentName || 'Treatment',
+                                })}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:shadow-2xs active:scale-95 ${
+                                  isSessAttended
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                    : isSessNoShow
+                                    ? 'bg-orange-50 text-orange-800 border-orange-200 hover:bg-orange-100'
+                                    : isSessHoliday
+                                    ? 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                                    : isSessCancelled
+                                    ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                }`}
+                                title="Click to view/edit treatment session details"
+                              >
+                                <span className="font-semibold">{s.treatmentName}</span>
+                                <span className="text-[10px] text-slate-400 font-normal">
+                                  (S{s.sessionNumber === -1 ? 'Hol' : s.sessionNumber}{s.totalSessions ? `/${s.totalSessions}` : ''})
+                                </span>
+                                {isSessAttended && <CheckIcon className="w-3.5 h-3.5 text-emerald-600 stroke-[2.5]" />}
+                                {isSessNoShow && <span className="text-[10px] text-orange-600 font-bold">No-show</span>}
+                                {s.painBefore !== null && s.painAfter !== null && (
+                                  <span className="text-[10px] text-emerald-600 font-medium ml-0.5">
+                                    Pain: {s.painBefore}→{s.painAfter}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
@@ -642,7 +850,7 @@ export default function TodayDashboard() {
             <div>
               {/* Weekday headers */}
               <div className="grid grid-cols-7 gap-1 text-center mb-1">
-                {WEEKDAY_LABELS_SHORT.map(d => (
+{WEEKDAY_LABELS_SHORT.map(d => (
                   <div key={d} className="text-[11px] font-bold text-slate-400 py-1">
                     {d}
                   </div>
@@ -655,39 +863,80 @@ export default function TodayDashboard() {
                   const dateStr = ymd(d);
                   const isCurrentMonth = d.getMonth() === calendarCursor.getMonth();
                   const isToday = dateStr === todayDateStr;
+                  const isPast = dateStr < todayDateStr;
                   const isSelected = selectedCustomDate === dateStr || (tab === 'today' && isToday && !selectedCustomDate);
                   const daySessions = monthSessionsByDate.get(dateStr) || [];
                   const count = daySessions.length;
 
-                  // Dot flags
-                  const hasAttended = daySessions.some(x => x.attended === 1);
-                  const hasPending = daySessions.some(x => x.attended === 0 && x.cancelled === 0 && x.noShow === 0 && x.isHoliday === 0);
-                  const hasHoliday = daySessions.some(x => x.isHoliday === 1);
-                  const hasNoShow = daySessions.some(x => x.noShow === 1);
+                  // Status breakdown for this day
+                  const attendedCount = daySessions.filter(x => x.attended === 1).length;
+                  const pendingCount = daySessions.filter(x => x.attended === 0 && x.cancelled === 0 && x.noShow === 0 && x.isHoliday === 0).length;
+                  const holidayCount = daySessions.filter(x => x.isHoliday === 1).length;
+                  const noShowCount = daySessions.filter(x => x.noShow === 1).length;
+
+                  const isCompleted = count > 0 && attendedCount === count;
+                  const isOverdue = count > 0 && isPast && (pendingCount > 0 || (noShowCount > 0 && attendedCount === 0));
+                  const isPendingUpcoming = count > 0 && !isPast && pendingCount > 0;
+                  const isHolidayDay = count > 0 && holidayCount === count;
+                  const isNonTreatment = count === 0;
+
+                  // Determine visible background and border color classes
+                  let dayStyle = 'bg-slate-50/40 text-slate-400 hover:bg-slate-100 border border-slate-100/60';
+                  if (isSelected) {
+                    dayStyle = 'bg-indigo-600 text-white font-bold shadow-xs shadow-indigo-300 ring-2 ring-indigo-400';
+                  } else if (isCompleted) {
+                    dayStyle = 'bg-emerald-50/90 text-emerald-900 border border-emerald-300/90 hover:bg-emerald-100 font-bold';
+                  } else if (isOverdue) {
+                    dayStyle = 'bg-rose-50/90 text-rose-900 border border-rose-300/90 hover:bg-rose-100 font-bold';
+                  } else if (isPendingUpcoming) {
+                    dayStyle = isToday
+                      ? 'bg-amber-50 text-amber-900 border-2 border-amber-400 font-bold hover:bg-amber-100'
+                      : 'bg-amber-50/80 text-amber-900 border border-amber-300/80 hover:bg-amber-100 font-bold';
+                  } else if (isHolidayDay) {
+                    dayStyle = 'bg-purple-50/90 text-purple-900 border border-purple-300/90 hover:bg-purple-100 font-bold';
+                  } else if (isToday) {
+                    dayStyle = 'bg-indigo-50/80 text-indigo-900 border-2 border-indigo-400 font-bold hover:bg-indigo-100';
+                  } else if (isCurrentMonth) {
+                    dayStyle = 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200/70';
+                  }
 
                   return (
                     <button
                       key={dateStr}
                       onClick={() => handleSelectDate(dateStr)}
-                      className={`h-11 rounded-xl p-1 text-xs font-semibold flex flex-col items-center justify-between transition-all relative ${
-                        isSelected
-                          ? 'bg-indigo-600 text-white font-bold shadow-xs shadow-indigo-300'
-                          : isToday
-                          ? 'bg-indigo-50 text-indigo-700 font-bold border border-indigo-200'
-                          : isCurrentMonth
-                          ? 'text-slate-700 hover:bg-slate-100'
-                          : 'text-slate-300 hover:bg-slate-50'
-                      }`}
-                      title={`${dateStr}: ${count} session(s)`}
+                      className={`h-11 rounded-xl p-1 text-xs flex flex-col items-center justify-between transition-all relative ${dayStyle}`}
+                      title={
+                        isNonTreatment 
+                          ? `${dateStr}: No scheduled treatments` 
+                          : isCompleted 
+                          ? `${dateStr}: All ${count} treatment(s) completed` 
+                          : isOverdue 
+                          ? `${dateStr}: ${pendingCount || noShowCount} overdue/missed treatment(s)` 
+                          : `${dateStr}: ${count} session(s) (${pendingCount} pending)`
+                      }
                     >
-                      <span className="text-[11px] leading-tight">{d.getDate()}</span>
+                      <div className="flex items-center justify-between w-full px-0.5">
+                        <span className={`text-[11px] leading-tight ${isSelected ? 'text-white' : ''}`}>
+                          {d.getDate()}
+                        </span>
+                        {/* Status chip or icon */}
+                        {isCompleted && !isSelected && (
+                          <span className="text-[9px] text-emerald-700 font-bold">✓</span>
+                        )}
+                        {isOverdue && !isSelected && (
+                          <span className="text-[9px] text-rose-600 font-extrabold">!</span>
+                        )}
+                      </div>
                       
-                      {/* Activity indicator dots */}
+                      {/* Activity indicator bar / dots */}
                       <div className="flex items-center gap-0.5 h-1.5 mb-0.5">
-                        {hasAttended && <span className={`w-1 h-1 rounded-full ${isSelected ? 'bg-emerald-300' : 'bg-emerald-500'}`} />}
-                        {hasPending && <span className={`w-1 h-1 rounded-full ${isSelected ? 'bg-amber-300' : 'bg-amber-500'}`} />}
-                        {hasNoShow && <span className={`w-1 h-1 rounded-full ${isSelected ? 'bg-orange-300' : 'bg-orange-500'}`} />}
-                        {hasHoliday && <span className={`w-1 h-1 rounded-full ${isSelected ? 'bg-purple-300' : 'bg-purple-500'}`} />}
+                        {isCompleted && <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-emerald-500'}`} />}
+                        {isOverdue && <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-rose-500'}`} />}
+                        {isPendingUpcoming && <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-amber-500'}`} />}
+                        {isHolidayDay && <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-purple-500'}`} />}
+                        {isNonTreatment && isCurrentMonth && (
+                          <span className="w-1 h-0.5 rounded-full bg-slate-200" />
+                        )}
                       </div>
                     </button>
                   );
@@ -695,19 +944,19 @@ export default function TodayDashboard() {
               </div>
             </div>
 
-            {/* Mini Legend */}
-            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between text-[11px] text-slate-500 px-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-emerald-500" /> Attended
+            {/* Mini Legend with Clear Descriptions */}
+            <div className="pt-3 border-t border-slate-100 grid grid-cols-2 gap-y-1.5 gap-x-2 text-[11px] text-slate-600 px-1">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-md bg-emerald-100 border border-emerald-400" /> Completed
               </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-amber-500" /> Pending
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-md bg-rose-100 border border-rose-400" /> Overdue / Missed
               </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-orange-500" /> No-show
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-md bg-amber-100 border border-amber-400" /> Pending Days
               </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-purple-500" /> Holiday
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-md bg-slate-100 border border-slate-300" /> Non-Treatment
               </span>
             </div>
 
@@ -831,20 +1080,34 @@ export default function TodayDashboard() {
                       const dateStr = ymd(d);
                       const isCurrentMonth = d.getMonth() === calendarCursor.getMonth();
                       const isToday = dateStr === todayDateStr;
+                      const isPast = dateStr < todayDateStr;
                       const daySessions = monthSessionsByDate.get(dateStr) || [];
+                      const count = daySessions.length;
+
                       const attendedCount = daySessions.filter(x => x.attended === 1).length;
+                      const pendingCount = daySessions.filter(x => x.attended === 0 && x.cancelled === 0 && x.noShow === 0 && x.isHoliday === 0).length;
+                      const isCompleted = count > 0 && attendedCount === count;
+                      const isOverdue = count > 0 && isPast && pendingCount > 0;
+                      const isPendingUpcoming = count > 0 && !isPast && pendingCount > 0;
+
+                      let cellBg = 'bg-white hover:bg-slate-50';
+                      if (isToday) {
+                        cellBg = 'bg-indigo-50/40 hover:bg-indigo-50/70 ring-1 ring-inset ring-indigo-300';
+                      } else if (isCompleted) {
+                        cellBg = 'bg-emerald-50/40 hover:bg-emerald-50/70';
+                      } else if (isOverdue) {
+                        cellBg = 'bg-rose-50/40 hover:bg-rose-50/70';
+                      } else if (isPendingUpcoming) {
+                        cellBg = 'bg-amber-50/40 hover:bg-amber-50/70';
+                      } else if (!isCurrentMonth) {
+                        cellBg = 'bg-slate-50/40 text-slate-400 hover:bg-slate-100/60';
+                      }
 
                       return (
                         <div
                           key={dateStr}
                           onClick={() => handleSelectDate(dateStr)}
-                          className={`min-h-26 p-2 flex flex-col justify-between transition-colors duration-75 cursor-pointer ${
-                            isToday 
-                              ? 'bg-indigo-50/40 hover:bg-indigo-50/70 ring-1 ring-inset ring-indigo-300' 
-                              : isCurrentMonth 
-                              ? 'bg-white hover:bg-slate-50' 
-                              : 'bg-slate-50/40 text-slate-400 hover:bg-slate-100/60'
-                          }`}
+                          className={`min-h-26 p-2 flex flex-col justify-between transition-colors duration-75 cursor-pointer ${cellBg}`}
                         >
                           {/* Date Header Row */}
                           <div className="flex items-center justify-between mb-1">
@@ -853,15 +1116,31 @@ export default function TodayDashboard() {
                                 {d.getDate()}
                               </span>
                             ) : (
-                              <span className={`text-xs font-bold ${isCurrentMonth ? 'text-slate-800' : 'text-slate-400'}`}>
+                              <span className={`text-xs font-bold ${
+                                isCompleted 
+                                  ? 'text-emerald-800' 
+                                  : isOverdue 
+                                  ? 'text-rose-800' 
+                                  : isCurrentMonth 
+                                  ? 'text-slate-800' 
+                                  : 'text-slate-400'
+                              }`}>
                                 {d.getDate()}
                               </span>
                             )}
 
-                            {daySessions.length > 0 && (
-                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600">
-                                {attendedCount > 0 ? `✓ ${attendedCount}/${daySessions.length}` : `${daySessions.length} booked`}
+                            {count > 0 ? (
+                              <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md border ${
+                                isCompleted 
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-200' 
+                                  : isOverdue 
+                                  ? 'bg-rose-100 text-rose-800 border-rose-200' 
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}>
+                                {isCompleted ? '✓ Completed' : isOverdue ? '! Overdue' : `${attendedCount}/${count} booked`}
                               </span>
+                            ) : (
+                              <span className="text-[9px] text-slate-300 font-medium">Off-day</span>
                             )}
                           </div>
 
@@ -887,7 +1166,7 @@ export default function TodayDashboard() {
                             })}
                             {daySessions.length > 2 && (
                               <div className="text-[9px] font-bold text-indigo-600 pl-0.5">
-                                +{daySessions.length - 2} more
+                                +{daySessions.length - 2} more session(s)
                               </div>
                             )}
                           </div>

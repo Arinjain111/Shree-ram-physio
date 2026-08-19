@@ -6,7 +6,6 @@ import { registerPrintHandlers } from './print';
 import { registerLayoutHandlers } from './layout';
 import { registerSyncHandlers } from './sync';
 import { registerClinicalHandlers } from './clinical';
-import { registerInventoryHandlers } from './inventory';
 import { registerExpenseHandlers } from './expenses';
 import { registerSessionHandlers } from './sessions';
 import { PrismaSyncEngine } from '../sync/prismaSyncEngine';
@@ -20,7 +19,6 @@ export function registerIpcHandlers(syncEngine: PrismaSyncEngine | null) {
     registerLayoutHandlers();
     registerSyncHandlers(syncEngine);
     registerClinicalHandlers();
-    registerInventoryHandlers();
     registerExpenseHandlers();
     registerSessionHandlers();
 }

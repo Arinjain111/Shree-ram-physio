@@ -808,18 +808,8 @@ include: {
     }
   });
 
-  // === New: get-session-stats ===
-  //
-  // Returns aggregate counts for the Today dashboard cards. All counts use
-  // the same mutually-exclusive state definitions enforced above.
-  //
-  // `upcoming` is clamped to the next 14 days. Previously the query had
-  // only a `gte: today` lower bound, so a clinic with months of prebooked
-  // appointments would surface unbounded counts on the dashboard card,
-  // pushing the UI to render a 4-digit number that's meaningless as a
-  // "coming up" signal. 14 days matches the horizon used elsewhere in the
-  // sync/run-loop window and matches user expectation ("what's coming up
-  // this week and next"). (v2.6.0 audit E4.)
+  // === get-session-stats ===
+  // Returns aggregate unique patient-visit counts for the Today dashboard cards.
   ipcMain.handle('get-session-stats', async () => {
     try {
       const prisma = getPrisma();
@@ -827,40 +817,104 @@ include: {
       const horizonEnd = new Date(today + 'T23:59:59.999Z');
       horizonEnd.setUTCDate(horizonEnd.getUTCDate() + 14);
 
-      const [todayCount, overdueCount, upcomingCount, noShowCount, attendedCount, allCount] = await prisma.$transaction([
-        prisma.treatmentSession.count({
-          where: { date: { gte: new Date(today + 'T00:00:00.000Z'), lte: new Date(today + 'T23:59:59.999Z') } }
+      const [todaySessions, overdueSessions, upcomingSessions, allSessions] = await prisma.$transaction([
+        prisma.treatmentSession.findMany({
+          where: { date: { gte: new Date(today + 'T00:00:00.000Z'), lte: new Date(today + 'T23:59:59.999Z') } },
+          select: {
+            date: true,
+            attended: true,
+            cancelled: true,
+            noShow: true,
+            isHoliday: true,
+            treatment: { select: { invoice: { select: { patientId: true } } } }
+          }
         }),
-        prisma.treatmentSession.count({
-          where: { date: { lt: new Date(today) }, attended: 0, cancelled: 0, noShow: 0, isHoliday: 0 }
+        prisma.treatmentSession.findMany({
+          where: { date: { lt: new Date(today) }, attended: 0, cancelled: 0, noShow: 0, isHoliday: 0 },
+          select: {
+            date: true,
+            treatment: { select: { invoice: { select: { patientId: true } } } }
+          }
         }),
-        prisma.treatmentSession.count({
+        prisma.treatmentSession.findMany({
           where: {
             date: { gte: new Date(today + 'T00:00:00.000Z'), lte: horizonEnd },
             attended: 0,
             cancelled: 0,
             noShow: 0,
             isHoliday: 0
+          },
+          select: {
+            date: true,
+            treatment: { select: { invoice: { select: { patientId: true } } } }
           }
         }),
-        prisma.treatmentSession.count({ where: { noShow: 1 } }),
-        prisma.treatmentSession.count({ where: { attended: 1 } }),
-        prisma.treatmentSession.count()
+        prisma.treatmentSession.findMany({
+          where: { isHoliday: 0, date: { not: null } },
+          select: {
+            date: true,
+            attended: true,
+            noShow: true,
+            treatment: { select: { invoice: { select: { patientId: true } } } }
+          }
+        })
       ]);
+
+      // Unique patient count scheduled for today
+      const todayPatientIds = new Set(todaySessions.map(s => s.treatment?.invoice?.patientId).filter(Boolean));
+      const todayCount = todayPatientIds.size;
+      const todayTreatmentsCount = todaySessions.length;
+
+      // Unique patient visits overdue (patientId + date)
+      const overdueVisitKeys = new Set(
+        overdueSessions.map(s => `${s.treatment?.invoice?.patientId}_${s.date ? s.date.toISOString().split('T')[0] : ''}`)
+      );
+      const overdueCount = overdueVisitKeys.size;
+
+      // Unique patient visits upcoming (patientId + date)
+      const upcomingVisitKeys = new Set(
+        upcomingSessions.map(s => `${s.treatment?.invoice?.patientId}_${s.date ? s.date.toISOString().split('T')[0] : ''}`)
+      );
+      const upcomingCount = upcomingVisitKeys.size;
+
+      // Calculate historical patient-visit attendance rate
+      const visitsMap = new Map<string, { attended: boolean; noShow: boolean }>();
+      for (const s of allSessions) {
+        const pId = s.treatment?.invoice?.patientId;
+        const dStr = s.date ? s.date.toISOString().split('T')[0] : null;
+        if (!pId || !dStr) continue;
+        const key = `${pId}_${dStr}`;
+        const v = visitsMap.get(key) || { attended: false, noShow: false };
+        if (s.attended === 1) v.attended = true;
+        if (s.noShow === 1) v.noShow = true;
+        visitsMap.set(key, v);
+      }
+
+      const totalVisits = visitsMap.size;
+      let attendedVisits = 0;
+      let noShowVisits = 0;
+      for (const v of visitsMap.values()) {
+        if (v.attended) attendedVisits++;
+        else if (v.noShow) noShowVisits++;
+      }
+
+      const completionRate = totalVisits > 0 ? Number(((attendedVisits / totalVisits) * 100).toFixed(1)) : 0;
+      const noShowRate = (attendedVisits + noShowVisits) > 0
+        ? Number(((noShowVisits / (attendedVisits + noShowVisits)) * 100).toFixed(1))
+        : 0;
 
       return {
         success: true,
         stats: {
           today: todayCount,
+          todayTreatments: todayTreatmentsCount,
           overdue: overdueCount,
           upcoming: upcomingCount,
-          noShow: noShowCount,
-          attended: attendedCount,
-          total: allCount,
-          completionRate: allCount > 0 ? Number((attendedCount / allCount * 100).toFixed(1)) : 0,
-          noShowRate: (attendedCount + noShowCount) > 0
-            ? Number((noShowCount / (attendedCount + noShowCount) * 100).toFixed(1))
-            : 0
+          noShow: noShowVisits,
+          attended: attendedVisits,
+          total: totalVisits,
+          completionRate,
+          noShowRate
         }
       };
     } catch (error) {
@@ -869,11 +923,127 @@ include: {
     }
   });
 
+  // === Mark all scheduled treatments for a patient on a specific date as attended ===
+  ipcMain.handle('mark-patient-date-attended', async (_event, patientId: number, dateStr: string, painBefore?: number | null, painAfter?: number | null) => {
+    try {
+      const prisma = getPrisma();
+      const safePatientId = assertId(patientId, 'patientId');
+      patientId = safePatientId;
+      if (!dateStr) throw new Error('Date is required');
+
+      const startDate = new Date(dateStr + 'T00:00:00.000Z');
+      const endDate = new Date(dateStr + 'T23:59:59.999Z');
+
+      const sessions = await prisma.treatmentSession.findMany({
+        where: {
+          date: { gte: startDate, lte: endDate },
+          isHoliday: 0,
+          treatment: {
+            invoice: {
+              patientId
+            }
+          }
+        }
+      });
+
+      if (sessions.length === 0) {
+        return { success: false, error: 'No scheduled treatment sessions found for this patient on this date' };
+      }
+
+      const sessionIds = sessions.map(s => s.id);
+      const treatmentIds = Array.from(new Set(sessions.map(s => s.treatmentId)));
+
+      await prisma.$transaction(async (tx) => {
+        await tx.treatmentSession.updateMany({
+          where: { id: { in: sessionIds } },
+          data: {
+            attended: 1,
+            cancelled: 0,
+            noShow: 0,
+            painBefore: painBefore !== undefined ? painBefore : undefined,
+            painAfter: painAfter !== undefined ? painAfter : undefined,
+            syncStatus: 'PENDING',
+            lastSyncAt: null
+          }
+        });
+
+        for (const tId of treatmentIds) {
+          await tx.treatment.update({
+            where: { id: tId },
+            data: { syncStatus: 'PENDING', lastSyncAt: null }
+          });
+        }
+      });
+
+      clearCache('invoices');
+      return { success: true, count: sessionIds.length, treatmentCount: treatmentIds.length };
+    } catch (error) {
+      log.error('sessions', 'Failed to mark patient date attended', { error: error instanceof Error ? error.message : String(error) });
+      return { success: false, error: redactError(error) };
+    }
+  });
+
+  // === Mark all scheduled treatments for a patient on a specific date as no-show ===
+  ipcMain.handle('mark-patient-date-no-show', async (_event, patientId: number, dateStr: string) => {
+    try {
+      const prisma = getPrisma();
+      const safePatientId = assertId(patientId, 'patientId');
+      patientId = safePatientId;
+      if (!dateStr) throw new Error('Date is required');
+
+      const startDate = new Date(dateStr + 'T00:00:00.000Z');
+      const endDate = new Date(dateStr + 'T23:59:59.999Z');
+
+      const sessions = await prisma.treatmentSession.findMany({
+        where: {
+          date: { gte: startDate, lte: endDate },
+          isHoliday: 0,
+          treatment: {
+            invoice: {
+              patientId
+            }
+          }
+        }
+      });
+
+      if (sessions.length === 0) {
+        return { success: false, error: 'No scheduled treatment sessions found for this patient on this date' };
+      }
+
+      const sessionIds = sessions.map(s => s.id);
+      const treatmentIds = Array.from(new Set(sessions.map(s => s.treatmentId)));
+
+      await prisma.$transaction(async (tx) => {
+        await tx.treatmentSession.updateMany({
+          where: { id: { in: sessionIds } },
+          data: {
+            noShow: 1,
+            attended: 0,
+            cancelled: 0,
+            syncStatus: 'PENDING',
+            lastSyncAt: null
+          }
+        });
+
+        for (const tId of treatmentIds) {
+          await tx.treatment.update({
+            where: { id: tId },
+            data: { syncStatus: 'PENDING', lastSyncAt: null }
+          });
+        }
+      });
+
+      clearCache('invoices');
+      return { success: true, count: sessionIds.length };
+    } catch (error) {
+      log.error('sessions', 'Failed to mark patient date no-show', { error: error instanceof Error ? error.message : String(error) });
+      return { success: false, error: redactError(error) };
+    }
+  });
+
   // === New: bulk-mark-today-attended ===
-  //
   // For the treatment-row header on the TreatmentSessionPanel: marks every
   // not-yet-finalized session with date == today as attended in one shot.
-  // Uses the same normalization as a single update so the result is clean.
   ipcMain.handle('bulk-mark-today-attended', async (_event, treatmentId: number) => {
     try {
       const prisma = getPrisma();

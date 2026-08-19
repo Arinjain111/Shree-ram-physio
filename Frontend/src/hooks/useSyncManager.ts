@@ -26,6 +26,9 @@ export const useSyncManager = () => {
     const syncNow = useCallback(async () => {
         setIsSyncing(true);
         setSyncMessage('Syncing with backend...');
+        window.dispatchEvent(new CustomEvent('sync-started', {
+            detail: { message: 'Connecting to cloud & analyzing changes...' }
+        }));
         try {
             const result = await ipcRenderer.invoke('sync-now');
             if (result.success) {
@@ -50,16 +53,28 @@ export const useSyncManager = () => {
                 throw new Error(errorMsg || 'Sync failed unknown error');
             }
         } catch (error) {
-            log.error('sync', 'Sync failed', { error: error instanceof Error ? error.message : String(error) });
-            setSyncMessage('Sync failed');
-            handleError(error, 'Sync with backend failed');
+            const rawMsg = error instanceof Error ? error.message : String(error);
+            const userFriendlyMsg = rawMsg.startsWith('Validation failed:')
+                ? rawMsg
+                : rawMsg.includes('400')
+                    ? 'Cloud server rejected data format. Please check invoice details.'
+                    : rawMsg.includes('ECONNREFUSED') || rawMsg.includes('Network Error')
+                        ? 'Unable to connect to cloud backend. Check internet or local server.'
+                        : rawMsg;
+
+            log.error('sync', 'Sync failed', { error: userFriendlyMsg });
+            setSyncMessage(userFriendlyMsg);
+            window.dispatchEvent(new CustomEvent('sync-failed', {
+                detail: { message: userFriendlyMsg }
+            }));
+            handleError(userFriendlyMsg);
             setTimeout(() => setSyncMessage(''), 5000);
             return false;
         } finally {
             setIsSyncing(false);
             loadDatabaseStats();
         }
-    }, [handleError, loadDatabaseStats]);
+    }, [handleError, loadDatabaseStats, log]);
 
     // Initializer & Listeners
     useEffect(() => {

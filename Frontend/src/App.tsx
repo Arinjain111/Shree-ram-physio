@@ -3,6 +3,8 @@ import { Routes, Route } from 'react-router-dom';
 import UpdateBanner from './components/layout/UpdateBanner';
 import HubLayout from './components/layout/HubLayout';
 import PageLoader from './components/layout/PageLoader';
+import ShutdownSyncModal from './components/common/ShutdownSyncModal';
+import SyncProgressHUD from './components/common/SyncProgressHUD';
 
 // Each page is split into its own JS chunk by Vite/Rollup. On first
 // navigation React.lazy() throws a Promise while the chunk is being
@@ -23,6 +25,8 @@ function App() {
   return (
     <div className="min-h-screen flex flex-col bg-linear-to-br from-slate-50 to-slate-100">
       <UpdateBanner />
+      <ShutdownSyncModal />
+      <SyncProgressHUD />
       <div className="px-4 flex-1">
         <Routes>
           <Route path="/" element={<PageLoader><Home /></PageLoader>} />

@@ -3,8 +3,9 @@ import { getPrismaClient } from '../database/prisma';
 import { logError, logWarning } from '../utils/errorLogger';
 import { logger } from '../utils/logger';
 import { getCached, setCache, clearCache } from '../utils/readCache';
-import axios from '../services/http'
+import axios from '../services/http';
 import { getBackendUrl } from '../config/backend';
+import { InvoiceDataSchema, validateData } from '../../src/schemas/validation.schema';
 
 export function registerInvoiceHandlers() {
   const prisma = getPrismaClient();
@@ -29,8 +30,6 @@ export function registerInvoiceHandlers() {
       }
 
       // Validate invoice data using Zod
-      // Fix import path to point to src directory
-      const { InvoiceDataSchema, validateData } = await import('../../src/schemas/validation.schema');
       const validation = validateData(InvoiceDataSchema, invoiceData);
 
       if (!validation.success) {
@@ -421,7 +420,6 @@ export function registerInvoiceHandlers() {
         return { success: false, error: 'This invoice is already synced. Please duplicate/reissue instead of editing.' };
       }
 
-      const { InvoiceDataSchema, validateData } = await import('../../src/schemas/validation.schema');
       const validation = validateData(InvoiceDataSchema, invoiceData);
       if (!validation.success) {
         return {

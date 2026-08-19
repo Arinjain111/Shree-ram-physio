@@ -19,10 +19,9 @@ logger.info('main', 'starting process', { pid: process.pid, argv: process.argv, 
 // Suppress Node.js warnings
 process.removeAllListeners('warning');
 
-// Disable GPU acceleration to avoid driver issues (especially on some AMD GPUs)
-app.disableHardwareAcceleration();
-app.commandLine.appendSwitch('disable-gpu');
-app.commandLine.appendSwitch('disable-gpu-compositing');
+// Enable GPU rasterization and zero-copy rendering for fast boot & smooth UI
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
 
 // Global error handlers to avoid silent exits in dev
 process.on('uncaughtException', (err) => {
@@ -38,6 +37,7 @@ dotenv.config();
 // Global references
 let mainWindow: BrowserWindow | null = null;
 let syncEngine: PrismaSyncEngine | null = null;
+let isExiting = false;
 
 // Ensure single instance
 const gotTheLock = app.requestSingleInstanceLock();
@@ -62,6 +62,7 @@ function createWindow() {
     width: 1200,
     height: 800,
     show: false,
+    backgroundColor: '#f8fafc',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -133,10 +134,19 @@ function createWindow() {
     }
   }
 
-  mainWindow.on('ready-to-show', () => {
-    logger.debug('main', 'ready-to-show, showing window');
-    mainWindow?.show();
-  });
+  let windowShown = false;
+  const showWindow = () => {
+    if (!windowShown && mainWindow) {
+      windowShown = true;
+      logger.debug('main', 'showing main window');
+      mainWindow.show();
+    }
+  };
+
+  mainWindow.once('ready-to-show', showWindow);
+
+  // Fast fallback to guarantee window visibility
+  setTimeout(showWindow, 600);
 
   mainWindow.webContents.on('did-finish-load', () => {
     logger.debug('main', 'did-finish-load');
@@ -146,74 +156,128 @@ function createWindow() {
     logger.error('main', 'did-fail-load', { errorCode, errorDescription, validatedURL });
   });
 
+  mainWindow.on('close', async (e) => {
+    if (isExiting) {
+      return;
+    }
+
+    if (syncEngine) {
+      try {
+        const summary = await syncEngine.getPendingSummary();
+        if (summary.total > 0) {
+          e.preventDefault();
+          const isConnected = await syncEngine.checkConnectivity();
+          mainWindow?.webContents.send('show-exit-sync-dialog', {
+            isConnected,
+            summary,
+          });
+
+          if (isConnected) {
+            // Kick off background sync while renderer displays live progress
+            syncEngine.performSync(true)
+              .then(async (result) => {
+                logger.info('app', 'Shutdown sync finished', { result: result.message });
+                isExiting = true;
+                syncEngine?.stopAutoSync();
+                await disconnectPrisma();
+                app.exit(0);
+              })
+              .catch(async (err) => {
+                logger.warn('app', 'Shutdown sync encountered error, exiting anyway', {
+                  error: err instanceof Error ? err.message : String(err)
+                });
+                isExiting = true;
+                syncEngine?.stopAutoSync();
+                await disconnectPrisma();
+                app.exit(0);
+              });
+          }
+          return;
+        }
+      } catch (err) {
+        logger.warn('app', 'Error checking pending count during window close', {
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+
+    isExiting = true;
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
 app.whenReady().then(async () => {
-  setupAutoUpdates();
+  // 1. Create window immediately so renderer HTML/CSS/JS starts parsing in parallel with DB boot
+  createWindow();
 
-  // Initialize database tables (create if not exists)
+  // 2. Initialize SQLite tables & Prisma in parallel
   try {
     await initializeDatabase();
+    const prisma = getPrismaClient();
+    await prisma.$executeRawUnsafe('PRAGMA foreign_keys = ON');
+    await prisma.$executeRawUnsafe('PRAGMA journal_mode = WAL');
+    await prisma.$executeRawUnsafe('PRAGMA synchronous = NORMAL');
+    logger.info('main', 'Prisma client initialized with WAL mode');
   } catch (error: any) {
     logger.error('main', 'Database initialization failed', { error: error?.message, stack: error?.stack });
     dialog.showErrorBox('Database Error', `Failed to initialize database: ${error.message}\n${error.stack || ''}`);
   }
 
-  // Initialize Prisma Client (do not crash app on failure)
-  let prisma = null;
-  try {
-    prisma = getPrismaClient();
-    // Verify foreign keys are enabled
-    await prisma.$executeRawUnsafe('PRAGMA foreign_keys = ON');
-    logger.info('main', 'Prisma client initialized');
-  } catch (error: any) {
-    prisma = null;
-    logger.error('main', 'Prisma initialization failed', { error: error?.message, stack: error?.stack });
-    dialog.showErrorBox('Database Error', `Failed to initialize Prisma: ${error.message}\n${error.stack || ''}`);
-  }
-
-  // Initialize sync engine
+  // 3. Initialize sync engine and register IPC handlers
   const backendUrl = getBackendUrl();
   syncEngine = new PrismaSyncEngine(backendUrl);
-
-  // Start auto-sync (every 10 minutes)
-  syncEngine.startAutoSync(10 * 60 * 1000);
-  // Run an initial sync on startup
-  syncEngine.performSync().catch((err) => {
-    logger.error('sync', 'Initial sync failed', { error: err instanceof Error ? err.message : String(err) });
-  });
-
-  // Register IPC handlers
   registerIpcHandlers(syncEngine);
 
-  createWindow();
+  // 4. Deferred background tasks (updates & periodic auto-sync)
+  setupAutoUpdates();
+  syncEngine.startAutoSync(10 * 60 * 1000);
+  setTimeout(() => {
+    syncEngine?.performSync().catch((err) => {
+      logger.warn('sync', 'Initial sync notice', { error: err instanceof Error ? err.message : String(err) });
+    });
+  }, 2500);
 });
 
 app.on('before-quit', async (event) => {
-  if (syncEngine || getPrismaClient()) {
-    event.preventDefault();
-
-    // Run a last-chance sync to push any pending changes before closing
-    if (syncEngine) {
-      try {
-        logger.info('app', 'Running shutdown sync...');
-        const result = await syncEngine.performSync(true);
-        logger.info('app', 'Shutdown sync finished', { result: result.message });
-      } catch (e) {
-        logger.warn('app', 'Shutdown sync failed, closing anyway', {
-          error: e instanceof Error ? e.message : String(e),
-        });
-      }
-      syncEngine.stopAutoSync();
-      syncEngine = null;
-    }
-
-    await disconnectPrisma();
-    setImmediate(() => app.exit(0));
+  if (isExiting) {
+    return;
   }
+
+  if (syncEngine) {
+    try {
+      const summary = await syncEngine.getPendingSummary();
+      if (summary.total > 0 && mainWindow && !mainWindow.isDestroyed()) {
+        event.preventDefault();
+        const isConnected = await syncEngine.checkConnectivity();
+        mainWindow.webContents.send('show-exit-sync-dialog', {
+          isConnected,
+          summary,
+        });
+
+        if (isConnected) {
+          syncEngine.performSync(true).finally(async () => {
+            isExiting = true;
+            syncEngine?.stopAutoSync();
+            await disconnectPrisma();
+            app.exit(0);
+          });
+        }
+        return;
+      }
+    } catch (e) {
+      logger.warn('app', 'Before-quit check failed', { error: String(e) });
+    }
+  }
+
+  isExiting = true;
+  if (syncEngine) {
+    syncEngine.stopAutoSync();
+    syncEngine = null;
+  }
+  await disconnectPrisma();
 });
 
 app.on('window-all-closed', () => {

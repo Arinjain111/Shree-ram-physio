@@ -3,24 +3,13 @@ import { getPrismaClient } from '../database/prisma';
 import { logger as log } from '../utils/logger';
 import { getCached, setCache, clearCache } from '../utils/readCache';
 
-let AddExpenseSchema: any;
-let validateData: any;
-
-async function ensureSchemas() {
-  if (!validateData) {
-    const mod = await import('../../src/schemas/validation.schema');
-    AddExpenseSchema = mod.AddExpenseSchema;
-    validateData = mod.validateData;
-  }
-}
+import { AddExpenseSchema, validateData } from '../../src/schemas/validation.schema';
 
 export function registerExpenseHandlers() {
   const prisma = getPrismaClient();
-  ensureSchemas().catch((e) => log.error('expense', 'Failed to load expense validation', { error: e instanceof Error ? e.message : String(e) }));
 
   ipcMain.handle('add-expense', async (_, data: unknown) => {
     try {
-      await ensureSchemas();
       const validation = validateData(AddExpenseSchema, data);
       if (!validation.success) return { success: false, error: validation.errors.join(', ') };
       const { category, amount, date, notes } = validation.data;

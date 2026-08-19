@@ -28,12 +28,24 @@ export default defineConfig(async (): Promise<UserConfig> => {
               rollupOptions: {
                 external: [
                   'electron',
+                  'electron-updater',
                   '@prisma/client',
                   '.prisma/client',
+                  '@prisma/adapter-better-sqlite3',
                   'better-sqlite3',
+                  'axios',
+                  'dotenv',
+                  'zod',
+                  'fuse.js',
+                  'date-fns',
                   '@libsql/win32-x64-msvc',
-                  '@libsql/*'
-                ]
+                  '@libsql/*',
+                  /^node:.*/
+                ],
+                onwarn(warning, defaultHandler) {
+                  if (warning.message && warning.message.includes('Unknown input options: platform')) return;
+                  defaultHandler(warning);
+                }
               }
             }
           }
@@ -44,7 +56,11 @@ export default defineConfig(async (): Promise<UserConfig> => {
             build: {
               outDir: 'dist-electron',
               rollupOptions: {
-                external: ['electron']
+                external: ['electron', /^node:.*/],
+                onwarn(warning, defaultHandler) {
+                  if (warning.message && warning.message.includes('Unknown input options: platform')) return;
+                  defaultHandler(warning);
+                }
               }
             }
           }

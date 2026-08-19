@@ -13,7 +13,6 @@ import PaymentModal from '@/components/billing/PaymentModal';
 import { ChartBarIcon } from '@/components/icons';
 import { CustomSelect } from '@/components/ui/CustomSelect';
 import type { DatabaseInvoice } from '@/types/database.types';
-import type { InventoryTransaction } from '@/types/inventory.types';
 import { ipcRenderer } from '@/lib/ipc';
 
 type DatePreset = '30days' | '3months' | '6months' | '1year' | 'custom';
@@ -68,7 +67,6 @@ interface ExpenseItem { id: number; category: string; amount: number; date: stri
 export default function Finances() {
   const { showToast } = useUI();
   const [invoices, setInvoices] = useState<DatabaseInvoice[]>([]);
-  const [inventoryTransactions, setInventoryTransactions] = useState<InventoryTransaction[]>([]);
   const [expenses, setExpenses] = useState<ExpenseItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>('overview');
@@ -103,15 +101,13 @@ export default function Finances() {
     const loadData = async () => {
       try {
         setIsLoading(true);
-        const [invResult, billResult, transResult, expenseResult] = await Promise.all([
+        const [invResult, billResult, expenseResult] = await Promise.all([
           ipcRenderer.invoke('load-invoices'),
           ipcRenderer.invoke('get-billing-summary'),
-          ipcRenderer.invoke('get-inventory-transactions', 5000),
           ipcRenderer.invoke('get-expenses'),
         ]);
         if (invResult.success) setInvoices(invResult.invoices);
         if (billResult.success) setBillingData(billResult);
-        if (transResult?.success) setInventoryTransactions(transResult.transactions);
         if (expenseResult?.success) setExpenses(expenseResult.expenses);
       } catch (error) {
         log.error('finances', 'Failed to load finance data', { error: error instanceof Error ? error.message : String(error) });
@@ -199,38 +195,33 @@ export default function Finances() {
       if (isWithinInterval(date, previousInterval)) previousInvoices.push(inv);
     });
 
-    const currentTrans: InventoryTransaction[] = [];
-    const previousTrans: InventoryTransaction[] = [];
+    const currentExp: ExpenseItem[] = [];
+    const previousExp: ExpenseItem[] = [];
     
-    inventoryTransactions.forEach(t => {
-      const date = new Date(t.date);
+    expenses.forEach(e => {
+      const date = new Date(e.date);
       if (!isValid(date)) return;
-      if (isWithinInterval(date, currentInterval)) currentTrans.push(t);
-      if (isWithinInterval(date, previousInterval)) previousTrans.push(t);
+      if (isWithinInterval(date, currentInterval)) currentExp.push(e);
+      if (isWithinInterval(date, previousInterval)) previousExp.push(e);
     });
 
-    const calculateMetrics = (invs: DatabaseInvoice[], trans: InventoryTransaction[]): Metrics => {
-      let revenue = invs.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
-      let expenses = 0;
-
-      trans.forEach(t => {
-        if (t.type === 'SALE') revenue += Number(t.totalAmount) || 0;
-        if (t.type === 'PURCHASE') expenses += Number(t.totalAmount) || 0;
-      });
+    const calculateMetrics = (invs: DatabaseInvoice[], exps: ExpenseItem[]): Metrics => {
+      const revenue = invs.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
+      const totalExpenses = exps.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
       const uniquePatients = new Set(invs.map(inv => inv.patient?.id || `${inv.patient?.firstName} ${inv.patient?.lastName}`));
       return {
         revenue,
-        expenses,
-        profit: revenue - expenses,
+        expenses: totalExpenses,
+        profit: revenue - totalExpenses,
         patients: uniquePatients.size,
         invoices: invs.length,
         avgRevenue: invs.length ? revenue / invs.length : 0
       };
     };
 
-    const currentM = calculateMetrics(currentInvoices, currentTrans);
-    const previousM = calculateMetrics(previousInvoices, previousTrans);
+    const currentM = calculateMetrics(currentInvoices, currentExp);
+    const previousM = calculateMetrics(previousInvoices, previousExp);
 
     const formatStr = preset === '30days' || preset === 'custom' && daysDiff <= 60 ? 'MMM dd' : 'MMM yyyy';
     const trendMap = new Map<string, number>();
@@ -243,20 +234,12 @@ export default function Finances() {
       }
     });
 
-    [...currentTrans].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()).forEach(t => {
-      const date = new Date(t.date);
-      if (isValid(date) && t.type === 'SALE') {
-        const key = format(date, formatStr);
-        trendMap.set(key, (trendMap.get(key) || 0) + Number(t.totalAmount));
-      }
-    });
-
     // Sort keys based on date
     const sortedKeys = Array.from(trendMap.keys()).sort((a, b) => new Date(a).getTime() - new Date(b).getTime());
     const finalChartData = sortedKeys.map(date => ({ date, revenue: trendMap.get(date) || 0 }));
 
     return { currentMetrics: currentM, previousMetrics: previousM, chartData: finalChartData };
-  }, [invoices, inventoryTransactions, startDate, endDate, preset]);
+  }, [invoices, expenses, startDate, endDate, preset]);
 
   const cashFlow = useMemo(() => {
     const invs = invoices.filter(inv => { const d = new Date(inv.date); return isValid(d) && d >= startOfDay(startDate) && d <= endOfDay(endDate); });
@@ -348,7 +331,7 @@ export default function Finances() {
             <button
               key={t.key}
               onClick={() => setActiveTab(t.key)}
-              className={`px-6 py-2 rounded-[16px] text-sm font-medium transition-all duration-300 ${
+              className={`px-6 py-2 rounded-2xl text-sm font-medium transition-all duration-300 ${
                 activeTab === t.key ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200/60' : 'text-slate-500 hover:bg-white/60 hover:text-indigo-600'
               }`}
             >
@@ -367,7 +350,7 @@ export default function Finances() {
                   <button
                     key={p}
                     onClick={() => handlePresetChange(p)}
-                    className={`px-5 py-2 rounded-[16px] text-sm font-medium transition-all duration-300 ${
+                    className={`px-5 py-2 rounded-2xl text-sm font-medium transition-all duration-300 ${
                       preset === p ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200/60' : 'text-slate-500 hover:bg-white/60 hover:text-indigo-600'
                     }`}
                   >
@@ -376,7 +359,7 @@ export default function Finances() {
                 ))}
                 <button
                   onClick={() => setPreset('custom')}
-                  className={`px-5 py-2 rounded-[16px] text-sm font-medium transition-all duration-300 ${
+                  className={`px-5 py-2 rounded-2xl text-sm font-medium transition-all duration-300 ${
                     preset === 'custom' ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200/60' : 'text-slate-500 hover:bg-white/60 hover:text-indigo-600'
                   }`}
                 >

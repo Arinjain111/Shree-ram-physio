@@ -79,7 +79,6 @@ Verified chunk sizes from `npm run build:vite` (gzip in parentheses):
 |-------------------|--------------|
 | Home              | 8 KB         |
 | Settings          | 14 KB        |
-| Inventory         | 14 KB        |
 | TreatmentSettings | 17 KB        |
 | InvoiceCustomizer | 24 KB        |
 | Finances          | 31 KB        |

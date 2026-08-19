@@ -109,9 +109,7 @@ export const InvoiceSyncSchema = z.object({
   id: z.number().int().positive().optional(),
   cloudId: z.number().int().positive().nullish(),
   patientCloudId: z.number().int().positive().nullish(),
-  invoiceNumber: z.string()
-    .regex(/^\d{4}$/, 'Invoice number must be 4 digits')
-    .min(1, 'Invoice number is required'),
+  invoiceNumber: z.string().min(1, 'Invoice number is required').max(50),
   patientId: z.number().int().positive(),
   date: ValidDateStringSchema,
   diagnosis: z.string().max(500).nullish(),
@@ -121,7 +119,15 @@ export const InvoiceSyncSchema = z.object({
   total: z.number().min(0, 'Total must be positive'),
   discount: z.number().min(0).default(0),
   discountType: z.enum(['amount', 'percentage']).default('amount'),
-  paymentStatus: z.enum(['paid', 'partial', 'unpaid', 'overdue']).optional(),
+  paymentStatus: z.union([
+    z.enum(['paid', 'partial', 'unpaid', 'overdue']),
+    z.string()
+  ]).nullish().transform(val => {
+    if (!val) return 'unpaid';
+    const lower = val.toLowerCase();
+    if (['paid', 'partial', 'unpaid', 'overdue'].includes(lower)) return lower as 'paid' | 'partial' | 'unpaid' | 'overdue';
+    return 'unpaid';
+  }),
   amountPaid: z.number().min(0).optional(),
   updatedAt: z.iso.datetime().optional(),
 }).transform(data => ({
@@ -158,41 +164,6 @@ export const TreatmentSyncSchema = z.object({
 
 export type TreatmentSync = z.infer<typeof TreatmentSyncSchema>;
 
-/**
- * Inventory Item Sync Schema — item data during sync
- */
-export const InventoryItemSyncSchema = z.object({
-  id: z.number().int().positive().optional(),
-  cloudId: z.number().int().positive().nullish(),
-  name: z.string().min(1, 'Name is required').max(200),
-  description: z.string().max(500).nullish(),
-  stock: z.number().int().min(0).default(0),
-  costPrice: z.number().min(0),
-  sellingPrice: z.number().min(0),
-  updatedAt: z.iso.datetime().optional(),
-});
-
-export type InventoryItemSync = z.infer<typeof InventoryItemSyncSchema>;
-
-/**
- * Inventory Transaction Sync Schema — transaction data during sync
- */
-export const InventoryTransactionSyncSchema = z.object({
-  id: z.number().int().positive().optional(),
-  cloudId: z.number().int().positive().nullish(),
-  itemCloudId: z.number().int().positive().nullish(),
-  itemId: z.number().int().positive(),
-  type: z.enum(['PURCHASE', 'SALE', 'ADJUSTMENT']),
-  quantity: z.number().int().min(1, 'Quantity must be at least 1'),
-  pricePerUnit: z.number().min(0),
-  totalAmount: z.number().min(0),
-  date: ValidDateStringSchema,
-  notes: z.string().max(500).nullish(),
-  updatedAt: z.iso.datetime().optional(),
-});
-
-export type InventoryTransactionSync = z.infer<typeof InventoryTransactionSyncSchema>;
-
 export const TreatmentSessionSyncSchema = z.object({
   id: z.number().int().positive().optional(),
   cloudId: z.number().int().positive().nullish(),
@@ -209,7 +180,12 @@ export const TreatmentSessionSyncSchema = z.object({
   painAfter: z.number().int().min(0).max(10).nullish(),
   notes: z.string().max(2000).nullish(),
   exercisesPerformed: z.string().max(2000).nullish(),
-  progress: z.enum(['improving', 'stable', 'worsening']).nullish(),
+  progress: z.union([z.enum(['improving', 'stable', 'worsening']), z.string()]).nullish().transform(val => {
+    if (!val) return null;
+    const lower = val.toLowerCase();
+    if (['improving', 'stable', 'worsening'].includes(lower)) return lower as 'improving' | 'stable' | 'worsening';
+    return null;
+  }),
   cancelled: z.number().int().min(0).max(1).default(0),
   noShow: z.number().int().min(0).max(1).default(0),
   isHoliday: z.number().int().min(0).max(1).default(0),
@@ -231,8 +207,6 @@ export const SyncRequestSchema = z.object({
   patients: z.array(PatientSyncSchema).max(500, 'Maximum 500 patients per sync batch').optional(),
   invoices: z.array(InvoiceSyncSchema).max(1000, 'Maximum 1000 invoices per sync batch').optional(),
   treatments: z.array(TreatmentSyncSchema).max(2000, 'Maximum 2000 treatments per sync batch').optional(),
-  inventoryItems: z.array(InventoryItemSyncSchema).max(500, 'Maximum 500 inventory items per sync batch').optional(),
-  inventoryTransactions: z.array(InventoryTransactionSyncSchema).max(2000, 'Maximum 2000 inventory transactions per sync batch').optional(),
   treatmentSessions: z.array(TreatmentSessionSyncSchema).max(5000, 'Maximum 5000 treatment sessions per sync batch').optional(),
 });
 
@@ -294,7 +268,7 @@ export const PresetSyncSchema = z.object({
 });
 
 export const PresetSyncRequestSchema = z.object({
-  presets: z.array(PresetSyncSchema).max(200, 'Maximum 200 presets per sync batch'),
+  presets: z.array(PresetSyncSchema).max(1000, 'Maximum 1000 presets per sync batch'),
 });
 
 export type PresetSyncRequest = z.infer<typeof PresetSyncRequestSchema>;
@@ -359,18 +333,6 @@ export const SyncResponseSchema = z.object({
         cloudId: z.number().int(),
       })
     ),
-    inventoryItems: z.array(
-      z.object({
-        localId: z.number().int().optional(),
-        cloudId: z.number().int(),
-      })
-    ).optional(),
-    inventoryTransactions: z.array(
-      z.object({
-        localId: z.number().int().optional(),
-        cloudId: z.number().int(),
-      })
-    ).optional(),
     treatmentSessions: z.array(
       z.object({
         localId: z.number().int().optional(),
@@ -382,8 +344,6 @@ export const SyncResponseSchema = z.object({
     patients: z.array(PatientSchema),
     invoices: z.array(InvoiceSchema),
     treatments: z.array(TreatmentSchema),
-    inventoryItems: z.array(z.any()).optional(),
-    inventoryTransactions: z.array(z.any()).optional(),
     treatmentSessions: z.array(TreatmentSessionResponseSchema),
   }),
   conflicts: z.array(

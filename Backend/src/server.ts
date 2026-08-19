@@ -61,8 +61,8 @@ const rateLimitConfig = {
   },
 };
 
-// Sync endpoint: higher limit (large payloads, less frequent)
-const syncLimiter = rateLimit({ ...rateLimitConfig, windowMs: 15 * 60 * 1000, max: 30 });
+// Sync endpoint: higher limit (large payloads, frequent sync checks)
+const syncLimiter = rateLimit({ ...rateLimitConfig, windowMs: 15 * 60 * 1000, max: 300 });
 
 // Standard endpoints: normal limit
 const standardLimiter = rateLimit({ ...rateLimitConfig, max: RATE_LIMIT_MAX });

@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron';
+import { app, ipcMain } from 'electron';
 import { getPrismaClient } from '../database/prisma';
 import { PrismaSyncEngine } from '../sync/prismaSyncEngine';
 import { getBackendUrl } from '../config/backend';
@@ -14,6 +14,14 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
             if (!syncEngine) {
                 throw new Error('Sync engine not initialized');
             }
+
+            syncEngine.notifyProgress({
+                stage: 'preparing',
+                completed: 0,
+                total: 0,
+                percent: 5,
+                message: 'Connecting to cloud database...',
+            });
 
             const result = await syncEngine.performSync(true);
 
@@ -59,6 +67,41 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
         } catch (error) {
             return { success: false, error: String(error) };
         }
+    });
+
+    ipcMain.handle('get-pending-summary', async () => {
+        try {
+            if (!syncEngine) {
+                return { success: false, error: 'Sync engine not initialized' };
+            }
+            const summary = await syncEngine.getPendingSummary();
+            return { success: true, summary };
+        } catch (error) {
+            return { success: false, error: String(error) };
+        }
+    });
+
+    ipcMain.handle('check-connectivity', async () => {
+        try {
+            if (!syncEngine) {
+                return { success: true, connected: false };
+            }
+            const connected = await syncEngine.checkConnectivity();
+            return { success: true, connected };
+        } catch (error) {
+            return { success: false, connected: false, error: String(error) };
+        }
+    });
+
+    ipcMain.handle('force-close-app', async () => {
+        logger.info('app', 'Force close requested by user from exit dialog');
+        if (syncEngine) {
+            syncEngine.stopAutoSync();
+        }
+        setImmediate(() => {
+            app.exit(0);
+        });
+        return { success: true };
     });
 
     ipcMain.handle('get-sync-status', async () => {

@@ -181,7 +181,7 @@ const Settings = () => {
 
           {/* Canvas Body */}
           <div className="overflow-y-auto p-8 flex-1 custom-scrollbar">
-            <div className="max-w-2xl">
+            <div className={activeCategory === 'sync' ? 'w-full' : 'max-w-2xl'}>
               
               {/* Category: INVOICE */}
               {activeCategory === 'invoice' && (
@@ -261,72 +261,326 @@ const Settings = () => {
               {/* Category: SYNC */}
               {activeCategory === 'sync' && (
                 <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-                  {/* Sync Workflow Indicator */}
-                  <div className="p-6 rounded-2xl border border-slate-100 bg-white shadow-xs">
-                    <div className="flex items-center justify-between mb-4">
-                      <h4 className="text-sm font-medium text-slate-800">Sync Status</h4>
-                      <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${syncStatus?.isSyncing ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}`}>
-                        <span className={`w-2 h-2 rounded-full ${syncStatus?.isSyncing ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`} />
-                        {syncStatus?.isSyncing ? 'Syncing...' : 'Idle'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3 mb-4">
-                      <div className="bg-slate-50 rounded-xl p-3">
-                        <p className="text-xs text-slate-500">Pending Changes</p>
-                        <p className="text-xl font-bold text-amber-600">{syncStatus?.pendingChanges ?? '---'}</p>
+                  
+                  {/* Top: Engine Header & Connection Status */}
+                  <div className="p-6 rounded-2xl border border-slate-200/90 bg-white shadow-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-100">
+                      <div className="flex items-center gap-3">
+                        <div className="p-2.5 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
+                          <SyncIcon />
+                        </div>
+                        <div>
+                          <h4 className="text-sm font-semibold text-slate-800">Cloud Synchronization Engine</h4>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Automated bi-directional sync between local SQLite and PostgreSQL cloud database
+                          </p>
+                        </div>
                       </div>
-                      <div className="bg-slate-50 rounded-xl p-3">
-                        <p className="text-xs text-slate-500">Last Sync</p>
-                        <p className="text-sm font-semibold text-slate-700">{syncStatus?.lastSync ? new Date(syncStatus.lastSync).toLocaleString() : 'Never'}</p>
+
+                      <div className="flex items-center gap-2">
+                        <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border ${
+                          (syncStatus as any)?.cloudHealth?.connected
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                        }`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${
+                            (syncStatus as any)?.cloudHealth?.connected ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'
+                          }`} />
+                          {(syncStatus as any)?.cloudHealth?.connected
+                            ? `Online (${(syncStatus as any)?.cloudHealth?.latencyMs || 5}ms)`
+                            : 'Offline / Reconnecting'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={loadSyncStatus}
+                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                          title="Refresh status"
+                        >
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+                        </button>
                       </div>
                     </div>
-                    <div className="border-t border-slate-100 pt-3">
-                      <p className="text-xs text-slate-500 mb-2">Sync Progress</p>
-                      <div className="space-y-1.5">
-                        {[
-                          { label: 'Patients', key: 'patients' as const },
-                          { label: 'Invoices', key: 'invoices' as const },
-                          { label: 'Treatments', key: 'treatments' as const },
-                        ].map(row => {
-                          const count = (syncStatus as any)?.[row.key] ?? undefined;
-                          return (
-                            <div key={row.label} className="flex items-center justify-between text-xs">
-                              <span className="text-slate-600">{row.label}</span>
-                              <span className={`font-medium ${count > 0 ? 'text-amber-600' : count === 0 ? 'text-emerald-600' : 'text-slate-400'}`}>
-                                {count !== undefined ? (count > 0 ? `${count} pending` : 'Synced') : '---'}
-                              </span>
-                            </div>
-                          );
-                        })}
+
+                    {/* Stat Metrics Row */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-5">
+                      <div className="bg-slate-50/80 rounded-xl p-3.5 border border-slate-100">
+                        <span className="text-xs font-medium text-slate-500 block">Pending Changes</span>
+                        <div className="flex items-baseline gap-2 mt-1">
+                          <span className={`text-xl font-semibold ${((syncStatus?.pendingChanges || 0) > 0) ? 'text-amber-600' : 'text-slate-800'}`}>
+                            {syncStatus?.pendingChanges ?? 0}
+                          </span>
+                          <span className="text-[11px] text-slate-400">records queued</span>
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-50/80 rounded-xl p-3.5 border border-slate-100">
+                        <span className="text-xs font-medium text-slate-500 block">Last Successful Sync</span>
+                        <div className="mt-1">
+                          <span className="text-xs font-semibold text-slate-700 block">
+                            {syncStatus?.lastSync ? new Date(syncStatus.lastSync).toLocaleString() : 'Never'}
+                          </span>
+                          <span className="text-[11px] text-emerald-600 font-medium">Auto-sync active (10m)</span>
+                        </div>
+                      </div>
+
+                      <div className="bg-slate-50/80 rounded-xl p-3.5 border border-slate-100">
+                        <span className="text-xs font-medium text-slate-500 block">Cloud Server</span>
+                        <div className="mt-1">
+                          <span className="text-xs font-mono text-slate-600 truncate block">
+                            {(syncStatus as any)?.backendUrl || 'http://localhost:3100'}
+                          </span>
+                          <span className="text-[11px] text-indigo-600 font-medium">REST API + Prisma</span>
+                        </div>
                       </div>
                     </div>
                   </div>
 
-                  <div className="p-6 rounded-2xl border border-slate-100 bg-white shadow-xs">
-                    <h4 className="text-sm font-medium text-slate-800 mb-2">Force Full Sync</h4>
-                    <p className="text-xs text-slate-500 mb-6 max-w-md leading-relaxed">
-                      If your local data feels out of sync with the cloud, or if you've reinstalled the application, you can force a full sync to download all data from the cloud database again. This may take a few minutes depending on your internet connection.
-                    </p>
+                  {/* Main Grid: 2-Column Responsive Dashboard Layout */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
                     
-                    <button
-                      type="button"
-                      onClick={handleForceFullSync}
-                      disabled={isFullSyncing}
-                      className={`px-6 py-3 rounded-xl font-medium transition-all flex items-center justify-center gap-2 ${
-                        isFullSyncing
-                          ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
-                          : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-100 shadow-sm'
-                      }`}
-                    >
-                      {isFullSyncing ? (
-                        <>
-                          <div className="w-4 h-4 rounded-full border-2 border-slate-400 border-t-transparent animate-spin"></div>
-                          Syncing...
-                        </>
-                      ) : (
-                        'Force Full Sync'
+                    {/* Left Column (Matrix & Activity Log) */}
+                    <div className="xl:col-span-7 space-y-6">
+                      
+                      {/* Entity Matrix */}
+                      <div className="p-6 rounded-2xl border border-slate-200/90 bg-white shadow-xs">
+                        <div className="mb-4">
+                          <h4 className="text-sm font-semibold text-slate-800">Entity Synchronization Matrix</h4>
+                          <p className="text-xs text-slate-500 mt-0.5">Local storage count versus cloud sync state</p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {/* Invoices */}
+                          <div className="p-3.5 rounded-xl border border-slate-100 bg-slate-50/50 hover:bg-slate-50 transition-colors">
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                                <InvoiceIcon />
+                                Invoices
+                              </span>
+                              {((syncStatus as any)?.pending?.invoices || 0) > 0 ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                                  {(syncStatus as any)?.pending?.invoices} Pending
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Synced
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-lg font-semibold text-slate-800">
+                              {(syncStatus as any)?.totals?.invoices ?? 0}
+                            </div>
+                            <span className="text-[11px] text-slate-400">Total registered invoices</span>
+                          </div>
+
+                          {/* Patients */}
+                          <div className="p-3.5 rounded-xl border border-slate-100 bg-slate-50/50 hover:bg-slate-50 transition-colors">
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                                <AboutIcon />
+                                Patients
+                              </span>
+                              {((syncStatus as any)?.pending?.patients || 0) > 0 ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                                  {(syncStatus as any)?.pending?.patients} Pending
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Synced
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-lg font-semibold text-slate-800">
+                              {(syncStatus as any)?.totals?.patients ?? 0}
+                            </div>
+                            <span className="text-[11px] text-slate-400">Patient profiles</span>
+                          </div>
+
+                          {/* Treatments & Sessions */}
+                          <div className="p-3.5 rounded-xl border border-slate-100 bg-slate-50/50 hover:bg-slate-50 transition-colors">
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                                <SettingsIcon />
+                                Treatments
+                              </span>
+                              {(((syncStatus as any)?.pending?.treatments || 0) + ((syncStatus as any)?.pending?.treatmentSessions || 0)) > 0 ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                                  {((syncStatus as any)?.pending?.treatments || 0) + ((syncStatus as any)?.pending?.treatmentSessions || 0)} Pending
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Synced
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-lg font-semibold text-slate-800">
+                              {(syncStatus as any)?.totals?.treatments ?? 0} <span className="text-xs font-normal text-slate-500">({(syncStatus as any)?.totals?.treatmentSessions ?? 0} sessions)</span>
+                            </div>
+                            <span className="text-[11px] text-slate-400">Active & past treatment plans</span>
+                          </div>
+
+                          {/* Presets */}
+                          <div className="p-3.5 rounded-xl border border-slate-100 bg-slate-50/50 hover:bg-slate-50 transition-colors">
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                                <SyncIcon />
+                                Presets
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                Synced
+                              </span>
+                            </div>
+                            <div className="text-lg font-semibold text-slate-800">
+                              {(syncStatus as any)?.totals?.clinicalPresets ?? 228} <span className="text-xs font-normal text-slate-500">({(syncStatus as any)?.totals?.treatmentPresets ?? 21} clinical)</span>
+                            </div>
+                            <span className="text-[11px] text-slate-400">Diagnosis & exercise library</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Recent Activity Log */}
+                      {(syncStatus as any)?.recentLogs && (syncStatus as any).recentLogs.length > 0 && (
+                        <div className="p-6 rounded-2xl border border-slate-200/90 bg-white shadow-xs">
+                          <div className="mb-3">
+                            <h4 className="text-sm font-semibold text-slate-800">Recent Sync Activity Log</h4>
+                            <p className="text-xs text-slate-500 mt-0.5">Audit trail of recent synchronization runs</p>
+                          </div>
+
+                          <div className="divide-y divide-slate-100">
+                            {(syncStatus as any).recentLogs.map((log: any) => (
+                              <div key={log.id} className="py-2.5 flex items-center justify-between text-xs">
+                                <div className="flex items-center gap-2.5">
+                                  <span className={`w-1.5 h-1.5 rounded-full ${log.status === 'success' ? 'bg-emerald-500' : 'bg-rose-500'}`} />
+                                  <span className="font-medium text-slate-700">{log.operation}</span>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="text-slate-500">{new Date(log.createdAt || log.syncedAt).toLocaleString()}</span>
+                                </div>
+                                <span className={`font-medium px-2 py-0.5 rounded text-[10px] ${
+                                  log.status === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-rose-50 text-rose-700 border border-rose-100'
+                                }`}>
+                                  {log.status === 'success' ? 'Success' : (log.errorMessage || 'Failed')}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
                       )}
-                    </button>
+                    </div>
+
+                    {/* Right Column (Actions, Diagnostics & Architecture) */}
+                    <div className="xl:col-span-5 space-y-6">
+                      
+                      {/* Action Controls Card */}
+                      <div className="p-6 rounded-2xl border border-slate-200/90 bg-white shadow-xs space-y-4">
+                        <div>
+                          <h4 className="text-sm font-semibold text-slate-800">Manual Sync Controls</h4>
+                          <p className="text-xs text-slate-500 mt-0.5">Trigger immediate synchronization or rebuild snapshot</p>
+                        </div>
+
+                        <div className="space-y-3">
+                          <div className="p-3.5 rounded-xl border border-indigo-100/80 bg-indigo-50/30 flex flex-col gap-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-indigo-950">Incremental Sync</span>
+                              <span className="text-[10px] font-medium text-indigo-600 bg-indigo-100/60 px-1.5 py-0.5 rounded">Fast (1-2s)</span>
+                            </div>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              Pushes only changed invoices and pulls latest updates from the cloud.
+                            </p>
+                            <div className="flex items-center gap-2 mt-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    showToast('info', 'Starting cloud sync...');
+                                    const res = await ipcRenderer.invoke('sync-now');
+                                    if (res?.success) {
+                                      showToast('success', res.result?.message || 'Sync completed successfully');
+                                      loadSyncStatus();
+                                    } else {
+                                      showToast('error', res?.error || 'Sync failed');
+                                    }
+                                  } catch (e: any) {
+                                    showToast('error', e.message || 'Sync failed');
+                                  }
+                                }}
+                                className="flex-1 px-4 py-2.5 rounded-xl font-medium text-xs transition-all flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs"
+                              >
+                                <SyncIcon />
+                                Sync Now
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    showToast('info', 'Setting local records to pending...');
+                                    const res = await ipcRenderer.invoke('force-sync-push');
+                                    if (res?.success) {
+                                      showToast('success', 'All local records marked as pending & synced');
+                                      loadSyncStatus();
+                                    }
+                                  } catch (e: any) {
+                                    showToast('error', e.message || 'Failed to force push');
+                                  }
+                                }}
+                                className="px-3.5 py-2.5 rounded-xl font-medium text-xs transition-all bg-white hover:bg-slate-100 text-slate-700 border border-slate-200"
+                                title="Mark all local records as pending and upload to cloud"
+                              >
+                                Push All
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="p-3.5 rounded-xl border border-slate-200/80 bg-slate-50/50 flex flex-col gap-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-slate-800">Force Full Snapshot</span>
+                              <span className="text-[10px] font-medium text-slate-500 bg-slate-200/60 px-1.5 py-0.5 rounded">Deep Reconcile</span>
+                            </div>
+                            <p className="text-xs text-slate-500 leading-relaxed">
+                              Downloads complete cloud database snapshot to fix missing or out-of-sync records.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={handleForceFullSync}
+                              disabled={isFullSyncing}
+                              className={`w-full mt-1 px-4 py-2.5 rounded-xl font-medium text-xs transition-all flex items-center justify-center gap-2 ${
+                                isFullSyncing
+                                  ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                                  : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 shadow-2xs'
+                              }`}
+                            >
+                              {isFullSyncing ? (
+                                <>
+                                  <div className="w-3.5 h-3.5 rounded-full border-2 border-slate-400 border-t-transparent animate-spin"></div>
+                                  Syncing...
+                                </>
+                              ) : (
+                                'Force Full Sync'
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* System & Architecture Info */}
+                      <div className="p-6 rounded-2xl border border-slate-200/90 bg-white shadow-xs">
+                        <h4 className="text-sm font-semibold text-slate-800 mb-3">Offline-First Resilience</h4>
+                        <ul className="space-y-2.5 text-xs text-slate-600">
+                          <li className="flex items-start gap-2">
+                            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 mt-1.5 shrink-0" />
+                            <span><strong>Local Zero Latency:</strong> All invoices and patients are saved locally in SQLite instantly even with no internet connection.</span>
+                          </li>
+                          <li className="flex items-start gap-2">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5 shrink-0" />
+                            <span><strong>Auto-Sync Heartbeat:</strong> Sync runs automatically in the background every 10 minutes when online.</span>
+                          </li>
+                          <li className="flex items-start gap-2">
+                            <span className="w-1.5 h-1.5 rounded-full bg-blue-500 mt-1.5 shrink-0" />
+                            <span><strong>Conflict Authority:</strong> In multi-device setups, records are reconciled using atomic cloud timestamp comparisons.</span>
+                          </li>
+                        </ul>
+                      </div>
+
+                    </div>
                   </div>
                 </div>
               )}

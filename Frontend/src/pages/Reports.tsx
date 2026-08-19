@@ -23,7 +23,6 @@ import {
 import { useUI } from '@/context/UIContext';
 import PageHeader from '@/components/layout/PageHeader';
 import type { DatabaseInvoice } from '@/types/database.types';
-import type { InventoryTransaction } from '@/types/inventory.types';
 import { ipcRenderer } from '@/lib/ipc';
 
 const PIE_COLORS = ['#6366f1', '#8b5cf6', '#0ea5e9', '#14b8a6', '#f59e0b', '#ec4899'];
@@ -31,11 +30,12 @@ const PIE_COLORS = ['#6366f1', '#8b5cf6', '#0ea5e9', '#14b8a6', '#f59e0b', '#ec4
 type DatePreset = '7days' | '30days' | 'thisMonth' | 'lastMonth' | 'custom';
 
 interface DayAggregate { date: string; revenue: number; expenses: number; patients: number; invoices: number; }
+interface ExpenseRecord { id: number; category: string; amount: number; date: string; notes?: string; }
 
 export default function Reports() {
   const { showToast } = useUI();
   const [invoices, setInvoices] = useState<DatabaseInvoice[]>([]);
-  const [invTransactions, setInvTransactions] = useState<InventoryTransaction[]>([]);
+  const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [preset, setPreset] = useState<DatePreset>('30days');
   const [startDate, setStartDate] = useState(subDays(new Date(), 30));
@@ -56,12 +56,12 @@ export default function Reports() {
     (async () => {
       try {
         setLoading(true);
-        const [invRes, txnRes] = await Promise.all([
+        const [invRes, expRes] = await Promise.all([
           ipcRenderer.invoke('load-invoices'),
-          ipcRenderer.invoke('get-inventory-transactions', 5000),
+          ipcRenderer.invoke('get-expenses'),
         ]);
         if (invRes.success) setInvoices(invRes.invoices);
-        if (txnRes.success) setInvTransactions(txnRes.transactions);
+        if (expRes.success) setExpenses(expRes.expenses);
       } catch { showToast('error', 'Failed to load report data'); }
       finally { setLoading(false); }
     })();
@@ -113,21 +113,20 @@ export default function Reports() {
     return isValid(d) && d >= startDate && d <= endDate;
   }), [invoices, startDate, endDate]);
 
-  const filteredTxns = useMemo(() => invTransactions.filter(t => {
-    const d = new Date(t.date);
+  const filteredExpenses = useMemo(() => expenses.filter(e => {
+    const d = new Date(e.date);
     return isValid(d) && d >= startDate && d <= endDate;
-  }), [invTransactions, startDate, endDate]);
+  }), [expenses, startDate, endDate]);
 
   // Summary metrics
   const summary = useMemo(() => {
     const rev = filteredInvoices.reduce((s, i) => s + (Number(i.total) || 0), 0);
-    const exp = filteredTxns.filter(t => t.type === 'PURCHASE').reduce((s, t) => s + (Number(t.totalAmount) || 0), 0);
-    const saleRev = filteredTxns.filter(t => t.type === 'SALE').reduce((s, t) => s + (Number(t.totalAmount) || 0), 0);
-    const totalRev = rev + saleRev;
+    const exp = filteredExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const totalRev = rev;
     const patientSet = new Set(filteredInvoices.map(i => i.patient?.id || `${i.patient?.firstName} ${i.patient?.lastName}`));
     const count = filteredInvoices.length;
     return { revenue: totalRev, expenses: exp, profit: totalRev - exp, patients: patientSet.size, invoices: count, avgPerPatient: patientSet.size ? totalRev / patientSet.size : 0 };
-  }, [filteredInvoices, filteredTxns]);
+  }, [filteredInvoices, filteredExpenses]);
 
   // Daily aggregates
   const dailyData = useMemo(() => {
@@ -143,13 +142,13 @@ export default function Reports() {
         entry.patients += 1;
       }
     });
-    filteredTxns.forEach(t => {
-      const key = format(new Date(t.date), 'yyyy-MM-dd');
+    filteredExpenses.forEach(e => {
+      const key = format(new Date(e.date), 'yyyy-MM-dd');
       const entry = map.get(key);
-      if (entry && t.type === 'PURCHASE') entry.expenses += Number(t.totalAmount) || 0;
+      if (entry) entry.expenses += Number(e.amount) || 0;
     });
     return Array.from(map.values());
-  }, [filteredInvoices, filteredTxns, startDate, endDate]);
+  }, [filteredInvoices, filteredExpenses, startDate, endDate]);
 
   // Monthly aggregates
   const monthlyData = useMemo(() => {
@@ -161,13 +160,13 @@ export default function Reports() {
       const entry = map.get(key);
       if (entry) entry.revenue += Number(inv.total) || 0;
     });
-    filteredTxns.forEach(t => {
-      const key = format(new Date(t.date), 'yyyy-MM');
+    filteredExpenses.forEach(e => {
+      const key = format(new Date(e.date), 'yyyy-MM');
       const entry = map.get(key);
-      if (entry && t.type === 'PURCHASE') entry.expenses += Number(t.totalAmount) || 0;
+      if (entry) entry.expenses += Number(e.amount) || 0;
     });
     return Array.from(map.values());
-  }, [filteredInvoices, filteredTxns, startDate, endDate]);
+  }, [filteredInvoices, filteredExpenses, startDate, endDate]);
 
   // Payment method breakdown
   const paymentData = useMemo(() => {
@@ -218,13 +217,12 @@ export default function Reports() {
       buckets[idx].patients.add(`${inv.patient?.id || ''}|${inv.patient?.firstName}|${inv.patient?.lastName}`);
     }
 
-    for (const t of filteredTxns) {
-      const d = new Date(t.date);
+    for (const e of filteredExpenses) {
+      const d = new Date(e.date);
       if (!isValid(d)) continue;
       const idx = getWeekIdx(d);
       if (idx < 0) continue;
-      if (t.type === 'SALE') buckets[idx].revenue += Number(t.totalAmount) || 0;
-      if (t.type === 'PURCHASE') buckets[idx].expenses += Number(t.totalAmount) || 0;
+      buckets[idx].expenses += Number(e.amount) || 0;
     }
 
     return weeks.map((w, i) => {
@@ -233,7 +231,7 @@ export default function Reports() {
       const we = endOfWeek(w, { weekStartsOn: 1 });
       return { week: `${format(ws, 'MMM dd')} - ${format(we, 'MMM dd')}`, revenue: b.revenue, expenses: b.expenses, profit: b.revenue - b.expenses, patients: b.patients.size, invoices: b.count };
     });
-  }, [filteredInvoices, filteredTxns, startDate, endDate]);
+  }, [filteredInvoices, filteredExpenses, startDate, endDate]);
 
   // Treatment frequency (by count, not revenue)
   const treatmentFrequency = useMemo(() => {

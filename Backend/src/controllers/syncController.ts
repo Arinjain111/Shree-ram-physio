@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
-import { SyncRequestSchema, validateOrThrow, type SyncRequest, type PatientSync, type InvoiceSync, type TreatmentSync, type InventoryItemSync, type InventoryTransactionSync, type TreatmentSessionSync } from '../schemas/validation.schema';
+import { SyncRequestSchema, validateOrThrow, type SyncRequest, type PatientSync, type InvoiceSync, type TreatmentSync, type TreatmentSessionSync } from '../schemas/validation.schema';
 import { logger } from '../utils/logger';
 
 interface SyncResult {
@@ -8,16 +8,12 @@ interface SyncResult {
     patients: Array<{ localId?: number; cloudId: number }>;
     invoices: Array<{ localId?: number; cloudId: number; originalNumber?: string; newNumber?: string }>;
     treatments: Array<{ localId?: number; cloudId: number }>;
-    inventoryItems: Array<{ localId?: number; cloudId: number }>;
-    inventoryTransactions: Array<{ localId?: number; cloudId: number }>;
     treatmentSessions: Array<{ localId?: number; cloudId: number }>;
   };
   updates: {
     patients: Array<{ id: number; firstName: string; lastName: string; age: number; gender: string; phone: string; uhid: string | null; createdAt: Date; updatedAt: Date }>;
     invoices: Array<{ id: number; invoiceNumber: string; patientId: number; date: Date; diagnosis: string; notes: string; paymentMethod: string; TransactionId: string | null; total: number; createdAt: Date; updatedAt: Date; patient: { id: number; firstName: string; lastName: string; age: number; gender: string; phone: string; uhid: string | null; createdAt: Date; updatedAt: Date }; treatments: Array<{ id: number; invoiceId: number; name: string; duration: string; sessions: number; startDate: Date; endDate: Date; amount: number; createdAt: Date; updatedAt: Date }> }>;
     treatments: Array<{ id: number; invoiceId: number; name: string; duration: string; sessions: number; startDate: Date; endDate: Date; amount: number; createdAt: Date; updatedAt: Date }>;
-    inventoryItems: Array<{ id: number; name: string; description: string | null; stock: number; costPrice: number; sellingPrice: number; createdAt: Date; updatedAt: Date }>;
-    inventoryTransactions: Array<{ id: number; itemId: number; type: string; quantity: number; pricePerUnit: number; totalAmount: number; date: Date; notes: string | null; createdAt: Date; updatedAt: Date }>;
     treatmentSessions: Array<{ id: number; treatmentId: number; sessionNumber: number; date: Date | null; attended: number; painBefore: number | null; painAfter: number | null; notes: string; exercisesPerformed: string; progress: string | null; cancelled: number; noShow: number; isHoliday: number; rescheduledDate: Date | null; createdAt: Date; updatedAt: Date }>;
   };
   conflicts: Array<{ localId?: number; originalNumber: string; newNumber: string; reason: string }>;
@@ -33,7 +29,7 @@ export const syncData = async (req: Request, res: Response) => {
   const log = logger.child({ fields: { endpoint: 'sync' } });
   log.debug('sync', 'Request received');
 
-  const { lastSyncTime, patients, invoices, treatments, inventoryItems, inventoryTransactions, treatmentSessions } = validateOrThrow<SyncRequest>(
+  const { lastSyncTime, patients, invoices, treatments, treatmentSessions } = validateOrThrow<SyncRequest>(
     SyncRequestSchema,
     req.body
   );
@@ -43,8 +39,6 @@ export const syncData = async (req: Request, res: Response) => {
       patients: patients?.length || 0,
       invoices: invoices?.length || 0,
       treatments: treatments?.length || 0,
-      inventoryItems: inventoryItems?.length || 0,
-      inventoryTransactions: inventoryTransactions?.length || 0,
       treatmentSessions: treatmentSessions?.length || 0,
     },
     mode: lastSyncTime ? 'incremental' : 'full',
@@ -57,23 +51,18 @@ export const syncData = async (req: Request, res: Response) => {
         patients: [],
         invoices: [],
         treatments: [],
-        inventoryItems: [],
-        inventoryTransactions: [],
         treatmentSessions: []
       },
       updates: {
         patients: [],
         invoices: [],
         treatments: [],
-        inventoryItems: [],
-        inventoryTransactions: [],
         treatmentSessions: []
       },
       conflicts: []
     };
     const patientIdMap = new Map<number, number>();
     const invoiceIdMap = new Map<number, number>();
-    const inventoryItemIdMap = new Map<number, number>();
     const treatmentIdMap = new Map<number, number>();
 
     // === SYNC PATIENTS ===
@@ -229,183 +218,86 @@ export const syncData = async (req: Request, res: Response) => {
   // === SYNC TREATMENTS ===
   if (treatments && treatments.length > 0) {
     for (const tr of treatments) {
-      const treatment = tr as TreatmentSync;
-      const resolvedInvoiceId =
-        treatment.invoiceCloudId || (treatment.invoiceId ? invoiceIdMap.get(treatment.invoiceId) : undefined);
-
-      if (!resolvedInvoiceId) {
-        log.warn('sync', 'Cannot resolve invoice ID for treatment', { name: treatment.name });
-        continue;
-      }
-
-      const treatmentData = {
-        invoiceId: resolvedInvoiceId,
-        name: treatment.name,
-        duration: treatment.duration || '',
-        sessions: treatment.sessions,
-        startDate: treatment.startDate,
-        endDate: treatment.endDate,
-        amount: treatment.amount,
-      };
-
-      // Three-way match (mirrors the patient dedup):
-      //   1) cloudId is set                              -> upsert by id
-      //   2) cloudId is null, but the same (invoiceId, name, sessions, amount)
-      //      already exists in the cloud
-      //                                                  -> update that row (dedup by identity)
-      //   3) truly new treatment                         -> create
-      // (Case 2 prevents the same bug we had for patients: when a local treatment
-      // is uploaded with cloudId=null and a network blip causes a retry, the
-      // old code created a duplicate cloud row. With the dedup the retry is
-      // a no-op update.)
-      let cloudTreatment;
-      if (treatment.cloudId) {
-        cloudTreatment = await prisma.treatment.upsert({
-          where: { id: treatment.cloudId },
-          update: treatmentData,
-          create: treatmentData,
-        });
-      } else {
-        const existingByIdentity = await prisma.treatment.findFirst({
-          where: {
-            invoiceId: resolvedInvoiceId,
-            name: treatment.name,
-            sessions: treatment.sessions,
-            amount: treatment.amount,
-          },
-        });
-        if (existingByIdentity) {
-          cloudTreatment = await prisma.treatment.update({
-            where: { id: existingByIdentity.id },
-            data: treatmentData,
-          });
-        } else {
-          cloudTreatment = await prisma.treatment.create({ data: treatmentData });
-        }
-      }
-
-      result.synced.treatments.push({
-        cloudId: cloudTreatment.id,
-        ...(treatment.id !== undefined ? { localId: treatment.id } : {}),
-      });
-
-      if (treatment.id) {
-        treatmentIdMap.set(treatment.id, cloudTreatment.id);
-      }
-    }
-  }
-
-  // === SYNC INVENTORY ITEMS ===
-  if (inventoryItems && inventoryItems.length > 0) {
-    for (const it of inventoryItems) {
       try {
-        const item = it as InventoryItemSync;
-        const itemData = {
-          name: item.name,
-          description: item.description ?? null,
-          stock: item.stock ?? 0,
-          costPrice: item.costPrice,
-          sellingPrice: item.sellingPrice,
-        };
+        const treatment = tr as TreatmentSync;
+        const resolvedInvoiceId =
+          treatment.invoiceCloudId || (treatment.invoiceId ? invoiceIdMap.get(treatment.invoiceId) : undefined);
 
-        let cloudItem;
-        if (item.cloudId) {
-          cloudItem = await prisma.inventoryItem.upsert({
-            where: { id: item.cloudId },
-            update: itemData,
-            create: itemData,
-          });
-        } else {
-          const existingByName = await prisma.inventoryItem.findFirst({
-            where: { name: item.name },
-          });
-          if (existingByName) {
-            cloudItem = await prisma.inventoryItem.update({
-              where: { id: existingByName.id },
-              data: itemData,
-            });
-          } else {
-            cloudItem = await prisma.inventoryItem.create({ data: itemData });
-          }
-        }
-
-        if (item.id) {
-          inventoryItemIdMap.set(item.id, cloudItem.id);
-        }
-
-        result.synced.inventoryItems.push({
-          cloudId: cloudItem.id,
-          ...(item.id !== undefined ? { localId: item.id } : {}),
-        });
-      } catch (err) {
-        log.error('sync', 'Failed to sync inventory item', {
-          name: (it as any)?.name,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-  }
-
-  // === SYNC INVENTORY TRANSACTIONS ===
-  if (inventoryTransactions && inventoryTransactions.length > 0) {
-    for (const tr of inventoryTransactions) {
-      try {
-        const txn = tr as InventoryTransactionSync;
-        const resolvedItemId =
-          txn.itemCloudId || (txn.itemId ? inventoryItemIdMap.get(txn.itemId) : undefined);
-
-        if (!resolvedItemId) {
-          log.warn('sync', 'Cannot resolve inventory item ID for transaction', { itemId: txn.itemId });
+        if (!resolvedInvoiceId) {
+          log.warn('sync', 'Cannot resolve invoice ID for treatment', { name: treatment.name });
           continue;
         }
 
-        const txnData = {
-          itemId: resolvedItemId,
-          type: txn.type,
-          quantity: txn.quantity,
-          pricePerUnit: txn.pricePerUnit,
-          totalAmount: txn.totalAmount,
-          date: txn.date,
-          notes: txn.notes ?? null,
+        // Verify that the parent invoice exists in the cloud database before attempting insert
+        const parentInvoiceExists = await prisma.invoice.findUnique({
+          where: { id: resolvedInvoiceId },
+          select: { id: true },
+        });
+
+        if (!parentInvoiceExists) {
+          log.warn('sync', 'Parent invoice not found in cloud DB, skipping treatment', {
+            treatmentName: treatment.name,
+            invoiceCloudId: resolvedInvoiceId,
+          });
+          continue;
+        }
+
+        const treatmentData = {
+          invoiceId: resolvedInvoiceId,
+          name: treatment.name,
+          duration: treatment.duration || '',
+          sessions: treatment.sessions,
+          startDate: treatment.startDate,
+          endDate: treatment.endDate,
+          amount: treatment.amount,
         };
 
-        let cloudTxn;
-        if (txn.cloudId) {
-          cloudTxn = await prisma.inventoryTransaction.upsert({
-            where: { id: txn.cloudId },
-            update: txnData,
-            create: txnData,
+        // Three-way match (mirrors the patient dedup):
+        //   1) cloudId is set                              -> upsert by id
+        //   2) cloudId is null, but the same (invoiceId, name, sessions, amount)
+        //      already exists in the cloud
+        //                                                  -> update that row (dedup by identity)
+        //   3) truly new treatment                         -> create
+        let cloudTreatment;
+        if (treatment.cloudId) {
+          cloudTreatment = await prisma.treatment.upsert({
+            where: { id: treatment.cloudId },
+            update: treatmentData,
+            create: treatmentData,
           });
         } else {
-          // Identity match to prevent duplicate transactions on retry
-          const existing = await prisma.inventoryTransaction.findFirst({
+          const existingByIdentity = await prisma.treatment.findFirst({
             where: {
-              itemId: resolvedItemId,
-              type: txn.type,
-              quantity: txn.quantity,
-              pricePerUnit: txn.pricePerUnit,
-              totalAmount: txn.totalAmount,
+              invoiceId: resolvedInvoiceId,
+              name: treatment.name,
+              sessions: treatment.sessions,
+              amount: treatment.amount,
             },
           });
-          if (existing) {
-            cloudTxn = await prisma.inventoryTransaction.update({
-              where: { id: existing.id },
-              data: txnData,
+          if (existingByIdentity) {
+            cloudTreatment = await prisma.treatment.update({
+              where: { id: existingByIdentity.id },
+              data: treatmentData,
             });
           } else {
-            cloudTxn = await prisma.inventoryTransaction.create({ data: txnData });
+            cloudTreatment = await prisma.treatment.create({ data: treatmentData });
           }
         }
 
-        result.synced.inventoryTransactions.push({
-          cloudId: cloudTxn.id,
-          ...(txn.id !== undefined ? { localId: txn.id } : {}),
+        result.synced.treatments.push({
+          cloudId: cloudTreatment.id,
+          ...(treatment.id !== undefined ? { localId: treatment.id } : {}),
         });
+
+        if (treatment.id) {
+          treatmentIdMap.set(treatment.id, cloudTreatment.id);
+        }
       } catch (err) {
-        log.error('sync', 'Failed to sync inventory transaction', {
-          itemId: (tr as any)?.itemId,
+        log.error('sync', 'Failed to sync treatment', {
+          name: (tr as any)?.name,
           error: err instanceof Error ? err.message : String(err),
         });
+        // Continue with next treatment instead of failing entire sync
       }
     }
   }
@@ -420,6 +312,20 @@ export const syncData = async (req: Request, res: Response) => {
 
         if (!resolvedTreatmentId) {
           log.warn('sync', 'Cannot resolve treatment ID for session', { treatmentId: session.treatmentId, sessionNumber: session.sessionNumber });
+          continue;
+        }
+
+        // Verify that the parent treatment exists in the cloud database before attempting insert
+        const parentTreatmentExists = await prisma.treatment.findUnique({
+          where: { id: resolvedTreatmentId },
+          select: { id: true },
+        });
+
+        if (!parentTreatmentExists) {
+          log.warn('sync', 'Parent treatment not found in cloud DB, skipping session', {
+            treatmentCloudId: resolvedTreatmentId,
+            sessionNumber: session.sessionNumber,
+          });
           continue;
         }
 
@@ -548,18 +454,6 @@ export const syncData = async (req: Request, res: Response) => {
     },
   });
 
-  // Get updated inventory items
-  result.updates.inventoryItems = await prisma.inventoryItem.findMany({
-    where: whereClause,
-    orderBy: { updatedAt: 'desc' },
-  });
-
-  // Get updated inventory transactions
-  result.updates.inventoryTransactions = await prisma.inventoryTransaction.findMany({
-    where: whereClause,
-    orderBy: { updatedAt: 'desc' },
-  });
-
   // Get updated treatment sessions
   result.updates.treatmentSessions = await prisma.treatmentSession.findMany({
     where: whereClause,
@@ -571,16 +465,12 @@ export const syncData = async (req: Request, res: Response) => {
       patients: result.synced.patients.length,
       invoices: result.synced.invoices.length,
       treatments: result.synced.treatments.length,
-      inventoryItems: result.synced.inventoryItems.length,
-      inventoryTransactions: result.synced.inventoryTransactions.length,
       treatmentSessions: result.synced.treatmentSessions.length,
     },
     updates: {
       patients: result.updates.patients.length,
       invoices: result.updates.invoices.length,
       treatments: result.updates.treatments.length,
-      inventoryItems: result.updates.inventoryItems.length,
-      inventoryTransactions: result.updates.inventoryTransactions.length,
       treatmentSessions: result.updates.treatmentSessions.length,
     },
     conflicts: result.conflicts.length,
@@ -601,8 +491,6 @@ export const syncData = async (req: Request, res: Response) => {
         patients: patients?.length || 0,
         invoices: invoices?.length || 0,
         treatments: treatments?.length || 0,
-        inventoryItems: inventoryItems?.length || 0,
-        inventoryTransactions: inventoryTransactions?.length || 0,
         treatmentSessions: treatmentSessions?.length || 0,
       },
       mode: lastSyncTime ? 'incremental' : 'full',
@@ -616,7 +504,7 @@ export const getSyncStatus = async (_req: Request, res: Response) => {
   // + `ApiError` rather than this controller rendering its own 500.
   // This keeps the failure shape uniform with every other mutating
   // endpoint (`{success, message, code?}` instead of ad-hoc JSON).
-  const [lastPatient, lastInvoice, lastTreatment, lastInvItem, lastInvTxn, lastSession] = await Promise.all([
+  const [lastPatient, lastInvoice, lastTreatment, lastSession] = await Promise.all([
     prisma.patient.findFirst({
       orderBy: { updatedAt: 'desc' },
       select: { updatedAt: true },
@@ -626,14 +514,6 @@ export const getSyncStatus = async (_req: Request, res: Response) => {
       select: { updatedAt: true },
     }),
     prisma.treatment.findFirst({
-      orderBy: { updatedAt: 'desc' },
-      select: { updatedAt: true },
-    }),
-    prisma.inventoryItem.findFirst({
-      orderBy: { updatedAt: 'desc' },
-      select: { updatedAt: true },
-    }),
-    prisma.inventoryTransaction.findFirst({
       orderBy: { updatedAt: 'desc' },
       select: { updatedAt: true },
     }),
@@ -647,8 +527,6 @@ export const getSyncStatus = async (_req: Request, res: Response) => {
     lastPatient?.updatedAt,
     lastInvoice?.updatedAt,
     lastTreatment?.updatedAt,
-    lastInvItem?.updatedAt,
-    lastInvTxn?.updatedAt,
     lastSession?.updatedAt
   ].filter((d): d is Date => !!d);
 
