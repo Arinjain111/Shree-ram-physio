@@ -447,17 +447,24 @@ const Settings = () => {
 
                           <div className="divide-y divide-slate-100">
                             {(syncStatus as any).recentLogs.map((log: any) => (
-                              <div key={log.id} className="py-2.5 flex items-center justify-between text-xs">
-                                <div className="flex items-center gap-2.5">
-                                  <span className={`w-1.5 h-1.5 rounded-full ${log.status === 'success' ? 'bg-emerald-500' : 'bg-rose-500'}`} />
-                                  <span className="font-medium text-slate-700">{log.operation}</span>
-                                  <span className="text-slate-300">·</span>
-                                  <span className="text-slate-500">{new Date(log.createdAt || log.syncedAt).toLocaleString()}</span>
+                              <div key={log.id} className="py-2.5 flex items-center justify-between text-xs gap-4">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <span className={`w-1.5 h-1.5 shrink-0 rounded-full ${log.status === 'success' ? 'bg-emerald-500' : 'bg-rose-500'}`} />
+                                  <span className="font-medium text-slate-700 shrink-0">{log.operation}</span>
+                                  <span className="text-slate-300 shrink-0">·</span>
+                                  <span className="text-slate-500 shrink-0">{new Date(log.createdAt || log.syncedAt).toLocaleString()}</span>
                                 </div>
-                                <span className={`font-medium px-2 py-0.5 rounded text-[10px] ${
-                                  log.status === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-rose-50 text-rose-700 border border-rose-100'
-                                }`}>
-                                  {log.status === 'success' ? 'Success' : (log.errorMessage || 'Failed')}
+                                <span 
+                                  title={log.status === 'success' ? 'Synchronization completed successfully' : (log.errorMessage || 'Sync failed')}
+                                  className={`font-medium px-2 py-0.5 rounded text-[10px] shrink-0 max-w-60 truncate cursor-default ${
+                                    log.status === 'success' 
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' 
+                                      : 'bg-rose-50 text-rose-700 border border-rose-100'
+                                  }`}
+                                >
+                                  {log.status === 'success' 
+                                    ? 'Success' 
+                                    : (log.errorMessage ? (log.errorMessage.split('\n')[0].slice(0, 35) + (log.errorMessage.length > 35 ? '…' : '')) : 'Failed')}
                                 </span>
                               </div>
                             ))}

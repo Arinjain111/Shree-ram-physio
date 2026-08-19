@@ -159,38 +159,20 @@ export class PrismaSyncEngine {
       // then vanished after sync" symptom). SYNCED rows are reproducible from
       // the cloud, so they're safe to dedupe.
       try {
-        const dupGroups: any[] = await this.prisma.$queryRawUnsafe(
-          `SELECT invoice_number FROM invoices
-             WHERE sync_status = 'SYNCED'
-             GROUP BY invoice_number HAVING COUNT(*) > 1`
-        );
-        let totalDeleted = 0;
-        for (const grp of dupGroups) {
-          const invoiceNum = grp?.invoice_number || grp?.invoiceNumber || (typeof grp === 'string' ? grp : null);
-          if (!invoiceNum) continue;
-          const rows = await this.prisma.invoice.findMany({
-            where: { invoiceNumber: String(invoiceNum), syncStatus: 'SYNCED' },
-            orderBy: [{ cloudId: 'desc' }, { id: 'asc' }]
-          });
-          const keep = rows[0];
-          const drop = rows.slice(1);
-          for (const d of drop) {
-            const droppedTreatments = await this.prisma.treatment.count({ where: { invoiceId: d.id } });
-            logger.warn('sync', 'Deduplicating SYNCED local invoice (same invoiceNumber, safe to drop)', {
-              invoiceNumber: String(invoiceNum),
-              keptId: keep.id,
-              keptCloudId: keep.cloudId,
-              droppedId: d.id,
-              droppedCloudId: d.cloudId,
-              droppedTreatments
-            });
-            await this.prisma.invoice.delete({ where: { id: d.id } });
-            totalDeleted++;
-          }
-        }
-        if (totalDeleted > 0) {
-          logger.info('sync', 'Removed duplicate SYNCED local invoices', { totalDeleted, groups: dupGroups.length });
-        }
+        await this.prisma.$executeRawUnsafe(`
+          DELETE FROM invoices
+          WHERE sync_status = 'SYNCED'
+            AND id NOT IN (
+              SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                  PARTITION BY invoice_number 
+                  ORDER BY CASE WHEN cloud_id IS NOT NULL THEN 0 ELSE 1 END, cloud_id DESC, id ASC
+                ) as rn
+                FROM invoices
+                WHERE sync_status = 'SYNCED'
+              ) WHERE rn = 1
+            )
+        `);
       } catch (dedupError) {
         // Don't block sync on cleanup failure — log and continue.
         logger.warn('sync', 'Duplicate-invoice cleanup failed (continuing)', {
@@ -278,29 +260,29 @@ export class PrismaSyncEngine {
       });
       await new Promise(resolve => setTimeout(resolve, 10));
 
-      // Self-heal: If any pending treatment/session has a parent invoice with null cloudId, include that invoice
+      // Self-heal: If any pending treatment/session needs its parent invoice, include that invoice in the upload batch
       const invoiceUploadMap = new Map<number, any>();
       for (const inv of pendingInvoices) {
         invoiceUploadMap.set(inv.id, inv);
       }
       for (const tr of pendingTreatments) {
-        if (tr.invoice && !tr.invoice.cloudId && !invoiceUploadMap.has(tr.invoice.id)) {
+        if (tr.invoice && !invoiceUploadMap.has(tr.invoice.id)) {
           invoiceUploadMap.set(tr.invoice.id, tr.invoice);
         }
       }
       for (const ts of pendingTreatmentSessions) {
-        if (ts.treatment?.invoice && !ts.treatment.invoice.cloudId && !invoiceUploadMap.has(ts.treatment.invoice.id)) {
+        if (ts.treatment?.invoice && !invoiceUploadMap.has(ts.treatment.invoice.id)) {
           invoiceUploadMap.set(ts.treatment.invoice.id, ts.treatment.invoice);
         }
       }
 
-      // Self-heal: If any invoice to upload has a patient with null cloudId, include that patient
+      // Self-heal: If any invoice to upload needs its patient, include that patient in the upload batch
       const patientUploadMap = new Map<number, any>();
       for (const p of pendingPatients) {
         patientUploadMap.set(p.id, p);
       }
       for (const inv of invoiceUploadMap.values()) {
-        if (inv.patient && !inv.patient.cloudId && !patientUploadMap.has(inv.patient.id)) {
+        if (inv.patient && !patientUploadMap.has(inv.patient.id)) {
           patientUploadMap.set(inv.patient.id, inv.patient);
         }
       }

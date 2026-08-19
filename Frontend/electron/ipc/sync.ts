@@ -44,25 +44,34 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
             logger.warn('sync', 'Forcing all local records to PENDING');
 
             const p = await prisma.patient.updateMany({
-                where: { cloudId: null },
+                where: { syncStatus: { not: 'PENDING' } },
                 data: { syncStatus: 'PENDING' }
             });
             const i = await prisma.invoice.updateMany({
-                where: { cloudId: null },
+                where: { syncStatus: { not: 'PENDING' } },
                 data: { syncStatus: 'PENDING' }
             });
             const t = await prisma.treatment.updateMany({
-                where: { cloudId: null },
+                where: { syncStatus: { not: 'PENDING' } },
+                data: { syncStatus: 'PENDING' }
+            });
+            const ts = await prisma.treatmentSession.updateMany({
+                where: { syncStatus: { not: 'PENDING' } },
                 data: { syncStatus: 'PENDING' }
             });
 
-            logger.info('sync', 'Updated status to PENDING', { patients: p.count, invoices: i.count, treatments: t.count });
+            logger.info('sync', 'Updated status to PENDING', { 
+                patients: p.count, 
+                invoices: i.count, 
+                treatments: t.count, 
+                treatmentSessions: ts.count 
+            });
 
             // Trigger sync immediately
             if (syncEngine) {
                 return syncEngine.performSync(true);
             }
-            return { success: true, message: `Ready to sync: ${p.count} patients, ${i.count} invoices` };
+            return { success: true, message: `Ready to sync: ${p.count} patients, ${i.count} invoices, ${t.count} treatments, ${ts.count} sessions` };
 
         } catch (error) {
             return { success: false, error: String(error) };
