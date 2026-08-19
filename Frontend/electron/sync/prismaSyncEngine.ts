@@ -555,10 +555,12 @@ export class PrismaSyncEngine {
       // 1. Pre-index Patients
       const allLocalPatients = await this.prisma.patient.findMany();
       const patientByCloudId = new Map<number, typeof allLocalPatients[0]>();
+      const patientByUhid = new Map<string, typeof allLocalPatients[0]>();
       const patientByIdentity = new Map<string, typeof allLocalPatients[0]>();
       for (const p of allLocalPatients) {
         if (p.cloudId) patientByCloudId.set(p.cloudId, p);
-        const identKey = `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${p.phone.trim()}`;
+        if (p.uhid && p.uhid.trim()) patientByUhid.set(p.uhid.trim(), p);
+        const identKey = `${p.firstName.trim().replace(/\s+/g, ' ').toLowerCase()}|${p.lastName.trim().replace(/\s+/g, ' ').toLowerCase()}|${p.phone.trim()}`;
         if (!patientByIdentity.has(identKey)) {
           patientByIdentity.set(identKey, p);
         }
@@ -567,10 +569,13 @@ export class PrismaSyncEngine {
       const patientWriteOps: any[] = [];
       for (const cloudPatient of updates.patients || []) {
         let localPatient = patientByCloudId.get(cloudPatient.id);
+        if (!localPatient && cloudPatient.uhid && cloudPatient.uhid.trim()) {
+          localPatient = patientByUhid.get(cloudPatient.uhid.trim());
+        }
         if (!localPatient) {
-          const identKey = `${cloudPatient.firstName.trim().toLowerCase()}|${cloudPatient.lastName.trim().toLowerCase()}|${cloudPatient.phone.trim()}`;
+          const identKey = `${cloudPatient.firstName.trim().replace(/\s+/g, ' ').toLowerCase()}|${cloudPatient.lastName.trim().replace(/\s+/g, ' ').toLowerCase()}|${cloudPatient.phone.trim()}`;
           const orphan = patientByIdentity.get(identKey);
-          if (orphan && !orphan.cloudId) {
+          if (orphan) {
             localPatient = orphan;
             logger.debug('sync', 'Re-binding orphan local patient to cloud ID', {
               firstName: cloudPatient.firstName,
@@ -607,10 +612,12 @@ export class PrismaSyncEngine {
       // Re-index local patients map after updates/creates
       const refreshedPatients = await this.prisma.patient.findMany();
       patientByCloudId.clear();
+      patientByUhid.clear();
       patientByIdentity.clear();
       for (const p of refreshedPatients) {
         if (p.cloudId) patientByCloudId.set(p.cloudId, p);
-        const identKey = `${p.firstName.trim().toLowerCase()}|${p.lastName.trim().toLowerCase()}|${p.phone.trim()}`;
+        if (p.uhid && p.uhid.trim()) patientByUhid.set(p.uhid.trim(), p);
+        const identKey = `${p.firstName.trim().replace(/\s+/g, ' ').toLowerCase()}|${p.lastName.trim().replace(/\s+/g, ' ').toLowerCase()}|${p.phone.trim()}`;
         patientByIdentity.set(identKey, p);
       }
 
