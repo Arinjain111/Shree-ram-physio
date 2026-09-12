@@ -71,38 +71,27 @@ export const syncData = async (req: Request, res: Response) => {
         try {
           const p = patient as PatientSync;
           const uhid = normalizeUhid(p.uhid);
+          const trimmedFirst = (p.firstName || '').trim();
+          const trimmedLast = (p.lastName || '').trim();
+          const rawPhone = (p.phone || '').trim();
           const patientData = {
-            firstName: p.firstName,
-            lastName: p.lastName,
+            firstName: trimmedFirst,
+            lastName: trimmedLast,
             age: p.age,
             gender: p.gender,
-            phone: p.phone,
+            phone: rawPhone,
             ...(uhid ? { uhid } : {}),
           };
 
           // Four-way match so the same patient never duplicates:
           //   1) cloudId is set              -> upsert by id (fast path, fresh sync)
-          //   2) cloudId is null, UHID set   -> upsert by uhid (recover from previous failed
-          //                                      syncs where the local row never received a cloudId)
-          //   3) cloudId is null, no UHID,
-          //      and a (firstName, lastName, phone) match exists
-          //                                   -> update the existing row (dedup by identity)
+          //   2) uhid is set (optional)      -> upsert by uhid (recover from previous failed syncs)
+          //   3) UHID absent/not matched     -> case-insensitive, whitespace-trimmed identity match
           //   4) truly new patient           -> plain create
           let cloudPatient;
 
-          // 1. Try match by UHID (if UHID exists in payload)
-          if (uhid) {
-            const existingByUhid = await prisma.patient.findUnique({ where: { uhid } });
-            if (existingByUhid) {
-              cloudPatient = await prisma.patient.update({
-                where: { id: existingByUhid.id },
-                data: patientData,
-              });
-            }
-          }
-
-          // 2. Try match by cloudId (if not matched by UHID)
-          if (!cloudPatient && p.cloudId) {
+          // 1. Try match by cloudId (if provided)
+          if (p.cloudId) {
             const existingById = await prisma.patient.findUnique({ where: { id: p.cloudId } });
             if (existingById) {
               cloudPatient = await prisma.patient.update({
@@ -112,13 +101,30 @@ export const syncData = async (req: Request, res: Response) => {
             }
           }
 
-          // 3. Try match by Identity (firstName, lastName, phone)
-          if (!cloudPatient) {
+          // 2. Try match by UHID (if UHID exists in payload - UHID is optional)
+          if (!cloudPatient && uhid) {
+            const existingByUhid = await prisma.patient.findUnique({ where: { uhid } });
+            if (existingByUhid) {
+              cloudPatient = await prisma.patient.update({
+                where: { id: existingByUhid.id },
+                data: patientData,
+              });
+            }
+          }
+
+          // 3. Try match by Identity (when UHID is absent):
+          //    Case-insensitive, whitespace-trimmed firstName, lastName, and phone
+          if (!cloudPatient && trimmedFirst && trimmedLast) {
+            const phoneDigits = rawPhone.replace(/\D/g, '');
+            const phoneCondition = phoneDigits.length >= 6
+              ? { phone: { contains: phoneDigits.slice(-10) } }
+              : (rawPhone ? { phone: rawPhone } : {});
+
             const existingByIdentity = await prisma.patient.findFirst({
               where: {
-                firstName: p.firstName,
-                lastName: p.lastName,
-                phone: p.phone,
+                firstName: { equals: trimmedFirst, mode: 'insensitive' },
+                lastName: { equals: trimmedLast, mode: 'insensitive' },
+                ...phoneCondition,
               },
             });
             if (existingByIdentity) {

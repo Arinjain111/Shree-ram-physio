@@ -237,6 +237,115 @@ export class PrismaSyncEngine {
       });
       const lastSyncTime = force ? null : (lastSuccessfulSync?.createdAt?.toISOString() ?? null);
 
+      // === SELF-HEALING: Clean corrupted/duplicate cloud IDs and empty string UHIDs ===
+      try {
+        await this.prisma.$executeRawUnsafe(
+          "UPDATE patients SET uhid = NULL WHERE uhid = '' OR TRIM(uhid) = ''"
+        );
+
+        // Deduplicate local patient cloud_id values if corrupted from past runs
+        const dupPatientClouds = await this.prisma.$queryRawUnsafe<{ cloud_id: number; cnt: number }[]>(
+          "SELECT cloud_id, COUNT(*) as cnt FROM patients WHERE cloud_id IS NOT NULL GROUP BY cloud_id HAVING cnt > 1"
+        );
+        for (const row of dupPatientClouds) {
+          const sharing = await this.prisma.patient.findMany({
+            where: { cloudId: row.cloud_id },
+            orderBy: [{ uhid: 'desc' }, { id: 'asc' }]
+          });
+          const toClear = sharing.slice(1);
+          if (toClear.length > 0) {
+            await this.prisma.patient.updateMany({
+              where: { id: { in: toClear.map(p => p.id) } },
+              data: { cloudId: null, syncStatus: 'PENDING' }
+            });
+            logger.info('sync', 'Self-healed duplicate patient cloud_id in local DB', {
+              cloudId: row.cloud_id,
+              keeperId: sharing[0].id,
+              clearedIds: toClear.map(p => p.id)
+            });
+          }
+        }
+
+        // Deduplicate local invoice cloud_id values
+        const dupInvoiceClouds = await this.prisma.$queryRawUnsafe<{ cloud_id: number; cnt: number }[]>(
+          "SELECT cloud_id, COUNT(*) as cnt FROM invoices WHERE cloud_id IS NOT NULL GROUP BY cloud_id HAVING cnt > 1"
+        );
+        for (const row of dupInvoiceClouds) {
+          const sharing = await this.prisma.invoice.findMany({
+            where: { cloudId: row.cloud_id },
+            orderBy: { id: 'asc' }
+          });
+          const toClear = sharing.slice(1);
+          if (toClear.length > 0) {
+            await this.prisma.invoice.updateMany({
+              where: { id: { in: toClear.map(inv => inv.id) } },
+              data: { cloudId: null, syncStatus: 'PENDING' }
+            });
+          }
+        }
+
+        // Deduplicate local treatment cloud_id values
+        const dupTreatmentClouds = await this.prisma.$queryRawUnsafe<{ cloud_id: number; cnt: number }[]>(
+          "SELECT cloud_id, COUNT(*) as cnt FROM treatments WHERE cloud_id IS NOT NULL GROUP BY cloud_id HAVING cnt > 1"
+        );
+        for (const row of dupTreatmentClouds) {
+          const sharing = await this.prisma.treatment.findMany({
+            where: { cloudId: row.cloud_id },
+            orderBy: { id: 'asc' }
+          });
+          const toClear = sharing.slice(1);
+          if (toClear.length > 0) {
+            await this.prisma.treatment.updateMany({
+              where: { id: { in: toClear.map(t => t.id) } },
+              data: { cloudId: null, syncStatus: 'PENDING' }
+            });
+          }
+        }
+
+        // Deduplicate local session cloud_id values
+        const dupSessionClouds = await this.prisma.$queryRawUnsafe<{ cloud_id: number; cnt: number }[]>(
+          "SELECT cloud_id, COUNT(*) as cnt FROM treatment_sessions WHERE cloud_id IS NOT NULL GROUP BY cloud_id HAVING cnt > 1"
+        );
+        for (const row of dupSessionClouds) {
+          const sharing = await this.prisma.treatmentSession.findMany({
+            where: { cloudId: row.cloud_id },
+            orderBy: { id: 'asc' }
+          });
+          const toClear = sharing.slice(1);
+          if (toClear.length > 0) {
+            await this.prisma.treatmentSession.updateMany({
+              where: { id: { in: toClear.map(s => s.id) } },
+              data: { cloudId: null, syncStatus: 'PENDING' }
+            });
+          }
+        }
+
+        // Deduplicate local session slots (treatment_id, session_number)
+        const dupSlots = await this.prisma.$queryRawUnsafe<{ treatment_id: number; session_number: number; cnt: number }[]>(
+          "SELECT treatment_id, session_number, COUNT(*) as cnt FROM treatment_sessions WHERE session_number > 0 GROUP BY treatment_id, session_number HAVING cnt > 1"
+        );
+        for (const row of dupSlots) {
+          const sessions = await this.prisma.treatmentSession.findMany({
+            where: { treatmentId: row.treatment_id, sessionNumber: row.session_number },
+            orderBy: [{ attended: 'desc' }, { cloudId: 'desc' }, { id: 'asc' }]
+          });
+          const toDelete = sessions.slice(1);
+          if (toDelete.length > 0) {
+            await this.prisma.treatmentSession.deleteMany({
+              where: { id: { in: toDelete.map(s => s.id) } }
+            });
+            logger.info('sync', 'Self-healed duplicate treatment session slot in local DB', {
+              treatmentId: row.treatment_id,
+              sessionNumber: row.session_number,
+              keeperId: sessions[0].id,
+              deletedCount: toDelete.length
+            });
+          }
+        }
+      } catch (selfHealingErr) {
+        logger.info('sync', 'Self-healing routine warning', { error: String(selfHealingErr) });
+      }
+
       // === FETCH PENDING DATA ===
       // We query full objects immediately for upload
       const pendingPatients = await this.prisma.patient.findMany({ where: { syncStatus: 'PENDING' } });
@@ -276,6 +385,17 @@ export class PrismaSyncEngine {
         }
       }
 
+      // Self-heal: If any pending session needs its parent treatment, include that treatment in the upload batch
+      const treatmentUploadMap = new Map<number, any>();
+      for (const tr of pendingTreatments) {
+        treatmentUploadMap.set(tr.id, tr);
+      }
+      for (const ts of pendingTreatmentSessions) {
+        if (ts.treatment && !treatmentUploadMap.has(ts.treatment.id)) {
+          treatmentUploadMap.set(ts.treatment.id, ts.treatment);
+        }
+      }
+
       // Self-heal: If any invoice to upload needs its patient, include that patient in the upload batch
       const patientUploadMap = new Map<number, any>();
       for (const p of pendingPatients) {
@@ -289,6 +409,7 @@ export class PrismaSyncEngine {
 
       const uploadPatients = Array.from(patientUploadMap.values());
       const uploadInvoices = Array.from(invoiceUploadMap.values());
+      const uploadTreatments = Array.from(treatmentUploadMap.values());
 
       logger.debug('sync', 'Pending items to upload', {
         patients: uploadPatients.length,
@@ -385,7 +506,7 @@ export class PrismaSyncEngine {
             updatedAt: inv.updatedAt ? new Date(inv.updatedAt).toISOString() : new Date().toISOString()
           };
         }),
-        treatments: pendingTreatments.map(t => ({
+        treatments: uploadTreatments.map(t => ({
           id: t.id,
           cloudId: t.cloudId,
           invoiceId: t.invoiceId,
@@ -568,12 +689,47 @@ export class PrismaSyncEngine {
 
       const patientWriteOps: any[] = [];
       for (const cloudPatient of updates.patients || []) {
-        let localPatient = patientByCloudId.get(cloudPatient.id);
-        if (!localPatient && cloudPatient.uhid && cloudPatient.uhid.trim()) {
-          localPatient = patientByUhid.get(cloudPatient.uhid.trim());
+        const cleanCloudUhid = (cloudPatient.uhid && typeof cloudPatient.uhid === 'string' && cloudPatient.uhid.trim().length > 0)
+          ? cloudPatient.uhid.trim()
+          : null;
+
+        let localPatient: typeof allLocalPatients[0] | undefined;
+
+        // Priority 1: Match by UHID (strongest immutable clinical identity)
+        if (cleanCloudUhid) {
+          localPatient = patientByUhid.get(cleanCloudUhid);
         }
+
+        // Priority 2: Match by cloudId ONLY IF identity is compatible
+        if (!localPatient && cloudPatient.id) {
+          const candidate = patientByCloudId.get(cloudPatient.id);
+          if (candidate) {
+            const cFn = (cloudPatient.firstName || '').trim().replace(/\s+/g, ' ').toLowerCase();
+            const cLn = (cloudPatient.lastName || '').trim().replace(/\s+/g, ' ').toLowerCase();
+            const candFn = candidate.firstName.trim().replace(/\s+/g, ' ').toLowerCase();
+            const candLn = candidate.lastName.trim().replace(/\s+/g, ' ').toLowerCase();
+            const candPhone = candidate.phone.trim();
+            const cloudPhone = (cloudPatient.phone || '').trim();
+
+            const nameMatches = (candFn === cFn && candLn === cLn) || candFn.includes(cFn) || cFn.includes(candFn);
+            const phoneMatches = Boolean(candPhone && cloudPhone && candPhone === cloudPhone);
+
+            if (nameMatches || phoneMatches) {
+              localPatient = candidate;
+            } else {
+              logger.info('sync', 'Rejecting bogus cloudId match: local record identity conflicts with cloud patient', {
+                cloudId: cloudPatient.id,
+                cloudName: `${cloudPatient.firstName} ${cloudPatient.lastName}`,
+                candidateId: candidate.id,
+                candidateName: `${candidate.firstName} ${candidate.lastName}`,
+              });
+            }
+          }
+        }
+
+        // Priority 3: Match by Identity (firstName | lastName | phone)
         if (!localPatient) {
-          const identKey = `${cloudPatient.firstName.trim().replace(/\s+/g, ' ').toLowerCase()}|${cloudPatient.lastName.trim().replace(/\s+/g, ' ').toLowerCase()}|${cloudPatient.phone.trim()}`;
+          const identKey = `${(cloudPatient.firstName || '').trim().replace(/\s+/g, ' ').toLowerCase()}|${(cloudPatient.lastName || '').trim().replace(/\s+/g, ' ').toLowerCase()}|${(cloudPatient.phone || '').trim()}`;
           const orphan = patientByIdentity.get(identKey);
           if (orphan) {
             localPatient = orphan;
@@ -586,6 +742,26 @@ export class PrismaSyncEngine {
           }
         }
 
+        // Target UHID to save - prevent SQLite unique constraint violation
+        let targetUhid: string | null = cleanCloudUhid;
+        if (targetUhid) {
+          const existingUhidOwner = patientByUhid.get(targetUhid);
+          if (existingUhidOwner && (!localPatient || existingUhidOwner.id !== localPatient.id)) {
+            const cFn = (cloudPatient.firstName || '').trim().replace(/\s+/g, ' ').toLowerCase();
+            const exFn = existingUhidOwner.firstName.trim().replace(/\s+/g, ' ').toLowerCase();
+            if (cFn === exFn || (cloudPatient.phone && existingUhidOwner.phone === cloudPatient.phone)) {
+              localPatient = existingUhidOwner;
+            } else {
+              logger.info('sync', 'UHID collision avoided: another local patient holds this UHID', {
+                uhid: targetUhid,
+                existingOwnerId: existingUhidOwner.id,
+                targetPatientId: localPatient?.id,
+              });
+              targetUhid = null;
+            }
+          }
+        }
+
         const patientData = {
           cloudId: cloudPatient.id,
           firstName: cloudPatient.firstName,
@@ -593,7 +769,7 @@ export class PrismaSyncEngine {
           age: cloudPatient.age,
           gender: cloudPatient.gender,
           phone: cloudPatient.phone,
-          uhid: cloudPatient.uhid,
+          uhid: targetUhid,
           syncStatus: 'SYNCED',
           lastSyncAt: new Date()
         };
@@ -638,7 +814,7 @@ export class PrismaSyncEngine {
           continue;
         }
 
-        let localInvoice = invoiceByCloudId.get(cloudInvoice.id) || invoiceByNumber.get(cloudInvoice.invoiceNumber);
+        let localInvoice = invoiceByNumber.get(cloudInvoice.invoiceNumber) || invoiceByCloudId.get(cloudInvoice.id);
 
         const invoicePayload = {
           cloudId: cloudInvoice.id,
@@ -742,7 +918,7 @@ export class PrismaSyncEngine {
       const sessionBySlot = new Map<string, typeof allLocalSessions[0]>();
       for (const s of allLocalSessions) {
         if (s.cloudId) sessionByCloudId.set(s.cloudId, s);
-        if (!s.cloudId && s.isHoliday === 0) {
+        if (s.isHoliday === 0 && s.sessionNumber > 0) {
           sessionBySlot.set(`${s.treatmentId}_${s.sessionNumber}`, s);
         }
       }
@@ -1204,7 +1380,9 @@ export class PrismaSyncEngine {
       this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } }),
     ]);
 
-    const total = patients + invoices + treatments + treatmentSessions;
+    // Central data metric tracks primary clinical records (patients + invoices).
+    // Child treatments and sessions sync automatically alongside them.
+    const total = patients + invoices;
     return {
       total,
       patients,
@@ -1274,7 +1452,8 @@ export class PrismaSyncEngine {
     }
 
     return {
-      pendingChanges: pendingPatients + pendingInvoices + pendingTreatments + pendingSessions,
+      // Primary data metric tracks core clinical records (patients + invoices); child treatments/sessions are synced automatically
+      pendingChanges: pendingPatients + pendingInvoices,
       patients: pendingPatients,
       invoices: pendingInvoices,
       treatments: pendingTreatments,

@@ -75,6 +75,8 @@ const PatientSearch = ({ invoices, onPatientSelect }: PatientSearchProps) => {
     else if (g === 'female') normalizedGender = 'Female';
 
     onPatientSelect({
+      id: patient.id,
+      cloudId: patient.cloudId,
       firstName: finalFirstName || '',
       lastName: finalLastName || '',
       age: patient.age,

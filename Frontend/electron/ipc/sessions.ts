@@ -125,7 +125,12 @@ async function backfillMissingTreatmentSessions(prisma: any) {
     const treatmentsWithoutSessions = await prisma.treatment.findMany({
       where: {
         sessions: { gt: 0 },
-        treatmentSessions: { none: {} }
+        treatmentSessions: { none: {} },
+        // Only backfill active treatments (endDate in the future or within the last 7 days)
+        OR: [
+          { endDate: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } },
+          { createdAt: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } }
+        ]
       },
       include: {
         invoice: true

@@ -402,9 +402,9 @@ const Settings = () => {
                                 <SettingsIcon />
                                 Treatments
                               </span>
-                              {(((syncStatus as any)?.pending?.treatments || 0) + ((syncStatus as any)?.pending?.treatmentSessions || 0)) > 0 ? (
+                              {((syncStatus as any)?.pending?.treatments || 0) > 0 ? (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                                  {((syncStatus as any)?.pending?.treatments || 0) + ((syncStatus as any)?.pending?.treatmentSessions || 0)} Pending
+                                  {(syncStatus as any)?.pending?.treatments} Pending
                                 </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">

@@ -1,6 +1,6 @@
 {
   "name": "shri-ram-physio-backend",
-  "version": "2.8.3",
+  "version": "2.8.4",
   "main": "dist/server.js",
   "scripts": {
     "dev": "nodemon --exec ts-node src/server.ts",

@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* Ensure dark variant is selector-based and never triggered automatically by OS media query */
+@custom-variant dark (&:where(.dark, .dark *));
+
 /* === Global Custom Scrollbars & Utilities === */
 
 /* Remove default browser scrollbar arrows and provide sleek transparent track */

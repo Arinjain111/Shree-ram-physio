@@ -352,6 +352,7 @@ export const generateInvoiceHTML = (
           align-items: flex-end; 
           padding-bottom: ${isCompact ? 4 : 8}px;
           padding-top: ${isCompact ? 8 : 12}px;
+          padding-left: ${isCompact ? 2 : 3}px;
           font-size: ${isCompact ? 11 : 14}px; 
         }
         .diagnosis strong { 
@@ -369,7 +370,7 @@ export const generateInvoiceHTML = (
           padding-bottom: ${isCompact ? 4 : 8}px;
           font-size: ${isCompact ? 11 : 14}px; 
           font-weight: 700;
-          margin-bottom: 0;
+          margin: 0;
         }
 
         /* Treatments Table */

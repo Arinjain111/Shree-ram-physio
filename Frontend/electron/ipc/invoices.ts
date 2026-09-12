@@ -43,55 +43,83 @@ export function registerInvoiceHandlers() {
 
       const uhid = normalizeUhid(validatedData.patient.uhid);
       const phone = normalizePhone(validatedData.patient.phone);
+      const trimmedFirst = (validatedData.patient.firstName || '').trim();
+      const trimmedLast = (validatedData.patient.lastName || '').trim();
 
       // Check if patient exists or create new
       let patient = null as any;
 
-      if (uhid) {
+      // 1. Direct Selection: local patient ID was passed from UI
+      if (validatedData.patient.id) {
+        patient = await prisma.patient.findUnique({
+          where: { id: validatedData.patient.id }
+        });
+      }
+
+      // 2. Try match by UHID (if UHID is provided - UHID is optional)
+      if (!patient && uhid) {
         patient = await prisma.patient.findUnique({
           where: { uhid }
         });
-      } else if (validatedData.patient.cloudId) {
+      }
+
+      // 3. Try match by cloudId
+      if (!patient && validatedData.patient.cloudId) {
         patient = await prisma.patient.findFirst({
           where: { cloudId: validatedData.patient.cloudId }
         });
-      } else if (phone) {
-        // Best-effort match when UHID is absent.
-        patient = await prisma.patient.findFirst({
-          where: {
-            firstName: validatedData.patient.firstName,
-            lastName: validatedData.patient.lastName,
-            phone
-          }
-        });
       }
+
+      // 4. Fallback Identity Match (when UHID is absent):
+      //    Case-insensitive, whitespace-trimmed name and normalized phone digits
+      if (!patient) {
+        const allLocalPatients = await prisma.patient.findMany();
+        const rawDigits = phone ? phone.replace(/\D/g, '') : '';
+
+        if (rawDigits.length >= 6) {
+          patient = allLocalPatients.find(p => {
+            const pFirst = (p.firstName || '').trim().toLowerCase();
+            const pLast = (p.lastName || '').trim().toLowerCase();
+            const pDigits = (p.phone || '').replace(/\D/g, '');
+            return pFirst === trimmedFirst.toLowerCase() &&
+                   pLast === trimmedLast.toLowerCase() &&
+                   (pDigits.endsWith(rawDigits) || rawDigits.endsWith(pDigits));
+          }) || null;
+        }
+
+        // If phone wasn't provided or didn't match, check if there is uniquely ONE patient with this exact name
+        if (!patient && trimmedFirst && trimmedLast) {
+          const nameMatches = allLocalPatients.filter(p => {
+            const pFirst = (p.firstName || '').trim().toLowerCase();
+            const pLast = (p.lastName || '').trim().toLowerCase();
+            return pFirst === trimmedFirst.toLowerCase() && pLast === trimmedLast.toLowerCase();
+          });
+          if (nameMatches.length === 1) {
+            patient = nameMatches[0];
+          }
+        }
+      }
+
+      const patientData = {
+        firstName: trimmedFirst,
+        lastName: trimmedLast,
+        age: validatedData.patient.age,
+        gender: validatedData.patient.gender,
+        phone: phone || validatedData.patient.phone || '',
+        ...(uhid ? { uhid } : {}),
+        syncStatus: 'PENDING'
+      };
 
       if (patient) {
         // Update patient info if changed
         patient = await prisma.patient.update({
           where: { id: patient.id },
-          data: {
-            firstName: validatedData.patient.firstName,
-            lastName: validatedData.patient.lastName,
-            age: validatedData.patient.age,
-            gender: validatedData.patient.gender,
-            phone: validatedData.patient.phone,
-            ...(uhid ? { uhid } : {}),
-            syncStatus: 'PENDING'
-          }
+          data: patientData
         });
       } else {
         // Create new patient
         patient = await prisma.patient.create({
-          data: {
-            firstName: validatedData.patient.firstName,
-            lastName: validatedData.patient.lastName,
-            age: validatedData.patient.age,
-            gender: validatedData.patient.gender,
-            phone: validatedData.patient.phone,
-            ...(uhid ? { uhid } : {}),
-            syncStatus: 'PENDING'
-          }
+          data: patientData
         });
       }
 
