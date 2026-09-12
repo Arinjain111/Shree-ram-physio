@@ -182,20 +182,20 @@ export class PrismaSyncEngine {
 
 
       // Check connectivity
-      if (!await this.checkConnectivity()) {
+      const conn = await this.checkConnectivityDetail();
+      if (!conn.connected) {
+        logger.warn('sync', 'Sync aborted — cloud connectivity check failed', { reason: conn.message });
         this.notifyProgress({
-          stage: 'completed',
+          stage: 'error',
           completed: 0,
           total: 0,
           percent: 100,
-          message: 'Offline — local mode active',
+          message: conn.message,
         });
-        this.notifyRenderer('sync-completed', {
-          timestamp: new Date().toISOString(),
-          synced: { patients: 0, invoices: 0, treatments: 0, treatmentSessions: 0, presets: {} },
-          message: 'Offline — local mode active'
+        this.notifyRenderer('sync-failed', {
+          message: conn.message,
         });
-        return { success: false, message: 'No internet connection' };
+        return { success: false, message: conn.message };
       }
 
       logger.debug('sync', 'Checking sync status');
@@ -1347,20 +1347,54 @@ export class PrismaSyncEngine {
   }
 
   /**
-   * Check if backend is reachable
+   * Check if backend is reachable with detailed diagnostic info
    */
-  public async checkConnectivity(): Promise<boolean> {
+  public async checkConnectivityDetail(): Promise<{ connected: boolean; message: string; statusCode?: number }> {
     try {
-      await http.get(`${this.backendUrl}/health`, {
+      const res = await http.get(`${this.backendUrl}/health`, {
         timeout: PrismaSyncEngine.HEALTH_TIMEOUT_MS
       });
-      return true;
-    } catch (err) {
+      return { connected: true, message: 'Connected', statusCode: res.status };
+    } catch (err: any) {
+      let message = 'Cannot reach cloud server';
+      let statusCode: number | undefined;
+
+      if (err.response) {
+        const status = typeof err.response.status === 'number' ? err.response.status : undefined;
+        statusCode = status;
+        if (status === 403) {
+          message = 'Cloud server is stopped (HTTP 403)';
+        } else if (status !== undefined && status >= 500) {
+          message = `Cloud server error (HTTP ${status})`;
+        } else if (status !== undefined) {
+          message = `Cloud server returned HTTP ${status}`;
+        }
+      } else if (err.code === 'ECONNABORTED' || err.message?.includes('timeout')) {
+        message = 'Cloud server connection timed out';
+      } else if (err.code === 'ECONNREFUSED') {
+        message = 'Cloud server connection refused';
+      } else if (err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN') {
+        message = 'Cannot resolve cloud server address (check internet)';
+      } else if (err.message) {
+        message = err.message;
+      }
+
       logger.debug('connectivity', 'Connectivity check failed', {
-        error: err instanceof Error ? err.message : String(err),
+        error: message,
+        statusCode,
+        rawError: err instanceof Error ? err.message : String(err),
       });
-      return false;
+
+      return { connected: false, message, statusCode };
     }
+  }
+
+  /**
+   * Check if backend is reachable (boolean convenience wrapper)
+   */
+  public async checkConnectivity(): Promise<boolean> {
+    const detail = await this.checkConnectivityDetail();
+    return detail.connected;
   }
 
   /**
@@ -1442,13 +1476,24 @@ export class PrismaSyncEngine {
 
     let latencyMs = 0;
     let connected = false;
+    let serverStatus = 'Offline';
     try {
       const start = Date.now();
-      await http.get(`${this.backendUrl}/health`, { timeout: 3000 });
+      const res = await http.get(`${this.backendUrl}/health`, { timeout: 3000 });
       latencyMs = Date.now() - start;
       connected = true;
-    } catch {
+      serverStatus = 'Online';
+    } catch (err: any) {
       connected = false;
+      if (err.response?.status === 403) {
+        serverStatus = 'Server Stopped (403)';
+      } else if (err.response?.status >= 500) {
+        serverStatus = `Server Error (${err.response.status})`;
+      } else if (err.code === 'ECONNABORTED') {
+        serverStatus = 'Timed out';
+      } else {
+        serverStatus = 'Offline / Reconnecting';
+      }
     }
 
     return {
@@ -1479,7 +1524,8 @@ export class PrismaSyncEngine {
       cloudHealth: {
         connected,
         latencyMs,
-        url: this.backendUrl
+        url: this.backendUrl,
+        statusText: serverStatus,
       },
       recentLogs: recentLogs.map(l => ({
         id: l.id,

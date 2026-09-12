@@ -36,7 +36,7 @@ const Settings = () => {
   useEffect(() => {
     loadSyncStatus();
     if (activeCategory !== 'sync') return;
-    const interval = setInterval(loadSyncStatus, 10000);
+    const interval = setInterval(loadSyncStatus, 60000); // Poll every 60s while on sync tab to conserve server compute
     return () => clearInterval(interval);
   }, [activeCategory]);
 
@@ -288,7 +288,7 @@ const Settings = () => {
                           }`} />
                           {(syncStatus as any)?.cloudHealth?.connected
                             ? `Online (${(syncStatus as any)?.cloudHealth?.latencyMs || 5}ms)`
-                            : 'Offline / Reconnecting'}
+                            : ((syncStatus as any)?.cloudHealth?.statusText || 'Offline / Reconnecting')}
                         </span>
                         <button
                           type="button"

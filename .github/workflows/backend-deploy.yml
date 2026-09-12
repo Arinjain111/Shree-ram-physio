@@ -83,9 +83,30 @@ jobs:
             --docker-registry-server-user ${{ secrets.DOCKERHUB_USERNAME }} \
             --docker-registry-server-password ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Restart App Service
+      - name: Start and Restart App Service
         run: |
+          echo "Starting App Service in case it was stopped..."
+          az webapp start --resource-group $RESOURCE_GROUP --name $WEBAPP_NAME
+          echo "Restarting App Service to load container updates..."
           az webapp restart --resource-group $RESOURCE_GROUP --name $WEBAPP_NAME
+
+      - name: Verify Web App State and Health
+        run: |
+          echo "Inspecting web app state in Azure..."
+          az webapp show --resource-group $RESOURCE_GROUP --name $WEBAPP_NAME --query "{state:state,usageState:usageState,enabled:enabled,sku:sku}"
+          
+          echo "Probing backend health endpoint at https://$WEBAPP_NAME.azurewebsites.net/health ..."
+          HEALTH_URL="https://$WEBAPP_NAME.azurewebsites.net/health"
+          for i in $(seq 1 18); do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$HEALTH_URL" || echo "000")
+            echo "Health probe attempt $i: HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Backend is online, healthy, and reachable!"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::Health check did not return HTTP 200 within 90 seconds. Current status: $HTTP_CODE"
 
       - name: Install dependencies for migrations
         run: |
