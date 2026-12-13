@@ -1,6 +1,7 @@
 import { PrismaClient } from '../generated/prisma';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Pool } from 'pg';
+import { logger } from '../utils/logger';
 
 /**
  * Determines whether the connection string targets a remote PostgreSQL host
@@ -16,11 +17,12 @@ function isRemotePostgres(dbUrl: string): boolean {
   }
 }
 
-/**
- * Creates a Prisma client backed by `pg.Pool` and `@prisma/adapter-pg`.
- * Works with both local Docker PostgreSQL and Supabase (Supavisor pooler or direct).
- */
-function createPrismaClient(): PrismaClient {
+const globalForPrisma = global as unknown as {
+  prisma: PrismaClient | undefined;
+  pgPool: Pool | undefined;
+};
+
+function createPrismaResources(): { prisma: PrismaClient; pool: Pool } {
   const dbUrl = process.env['DATABASE_URL'] ?? '';
 
   if (dbUrl.startsWith('prisma://')) {
@@ -37,18 +39,35 @@ function createPrismaClient(): PrismaClient {
     ...(isRemotePostgres(dbUrl) ? { ssl: { rejectUnauthorized: false } } : {}),
   });
 
+  // Prevent unhandled 'error' events on idle clients from crashing Node
+  pool.on('error', (err) => {
+    logger.error('db', 'Unexpected PostgreSQL pool error on idle client', {
+      error: err.message,
+    });
+  });
+
   const adapter = new PrismaPg(pool);
-  return new PrismaClient({ adapter });
+  const prisma = new PrismaClient({ adapter });
+
+  return { prisma, pool };
 }
 
-// Prevent multiple PrismaClient instances in development (hot-reload safe).
-const globalForPrisma = global as unknown as { prisma: PrismaClient };
+const resources =
+  globalForPrisma.prisma && globalForPrisma.pgPool
+    ? { prisma: globalForPrisma.prisma, pool: globalForPrisma.pgPool }
+    : createPrismaResources();
 
-export const prisma: PrismaClient =
-  globalForPrisma.prisma ?? createPrismaClient();
+export const prisma: PrismaClient = resources.prisma;
+const pgPool: Pool = resources.pool;
 
 if (process.env['NODE_ENV'] !== 'production') {
   globalForPrisma.prisma = prisma;
+  globalForPrisma.pgPool = pgPool;
+}
+
+export async function closeDatabase(): Promise<void> {
+  await prisma.$disconnect();
+  await pgPool.end();
 }
 
 export default prisma;

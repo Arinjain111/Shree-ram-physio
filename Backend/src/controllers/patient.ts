@@ -1,27 +1,31 @@
 import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
 import { ApiError } from '../middleware/errorHandler';
+import { parsePagination } from '../utils/pagination';
 
 // Get all patients
 export const getAllPatients = async (req: Request, res: Response) => {
-  const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
-  const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : undefined;
+  const pagination = parsePagination(req);
 
-  const patients = await prisma.patient.findMany({
-    orderBy: { createdAt: 'desc' },
-    include: { invoices: { include: { treatments: true } } },
-    ...(page !== undefined && pageSize !== undefined
-      ? { skip: (page - 1) * pageSize, take: pageSize }
-      : {}),
-  });
-
-  const total = await prisma.patient.count();
+  const [patients, total] = await Promise.all([
+    prisma.patient.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: { invoices: { include: { treatments: true } } },
+      ...(pagination ? { skip: pagination.skip, take: pagination.take } : {}),
+    }),
+    prisma.patient.count(),
+  ]);
 
   res.json({
     success: true,
     patients,
-    pagination: page !== undefined && pageSize !== undefined
-      ? { page, pageSize, total, totalPages: Math.ceil(total / pageSize) }
+    pagination: pagination
+      ? {
+          page: pagination.page,
+          pageSize: pagination.pageSize,
+          total,
+          totalPages: Math.ceil(total / pagination.pageSize),
+        }
       : undefined,
   });
 };
@@ -75,10 +79,10 @@ export const searchPatients = async (req: Request, res: Response) => {
   const patients = await prisma.patient.findMany({
     where: {
       OR: [
-        { firstName: { contains: query } },
-        { lastName: { contains: query } },
-        { uhid: { contains: query } },
-        { phone: { contains: query } },
+        { firstName: { contains: query, mode: 'insensitive' } },
+        { lastName: { contains: query, mode: 'insensitive' } },
+        { uhid: { contains: query, mode: 'insensitive' } },
+        { phone: { contains: query, mode: 'insensitive' } },
       ],
     },
     orderBy: {
@@ -177,7 +181,7 @@ export const updatePatient = async (req: Request, res: Response) => {
   }
 
   const updateData: Record<string, unknown> = {};
-  if (age) {
+  if (age !== undefined) {
     const numericAge = parseInt(age, 10);
     if (Number.isNaN(numericAge) || numericAge < 0) {
       throw new ApiError(400, 'Age must be a valid non-negative number', { code: 'INVALID_AGE' });

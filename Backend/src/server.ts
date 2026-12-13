@@ -12,7 +12,8 @@ import sessionRoutes from './routes/session';
 import treatmentPresetRoutes from './routes/treatmentPreset';
 import clinicalRoutes from './routes/clinical';
 import resetRoutes from './routes/reset';
-import prisma from './lib/prisma';
+import type { Server } from 'http';
+import prisma, { closeDatabase } from './lib/prisma';
 import { errorHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
 import { requireApiKey } from './middleware/auth';
@@ -64,8 +65,13 @@ const rateLimitConfig = {
 // Sync endpoint: higher limit (large payloads, frequent sync checks)
 const syncLimiter = rateLimit({ ...rateLimitConfig, windowMs: 15 * 60 * 1000, max: 300 });
 
-// Standard endpoints: normal limit
-const standardLimiter = rateLimit({ ...rateLimitConfig, max: RATE_LIMIT_MAX });
+// Standard endpoints: normal limit (skip routes that have their own dedicated limiters)
+const standardLimiter = rateLimit({
+  ...rateLimitConfig,
+  max: RATE_LIMIT_MAX,
+  skip: (req: Request) =>
+    req.originalUrl.startsWith('/api/sync') || req.originalUrl.startsWith('/api/database'),
+});
 
 // Reset endpoint: very strict limit (dangerous operation)
 const resetLimiter = rateLimit({ ...rateLimitConfig, windowMs: 60 * 60 * 1000, max: 5 });
@@ -74,9 +80,22 @@ app.use('/api/sync', syncLimiter);
 app.use('/api/database', resetLimiter);
 app.use('/api/', standardLimiter);
 
-// Health check
+// Health check (lightweight liveness probe for Docker / Azure)
 app.get('/health', (_req: Request, res: Response) => {
   res.json({ status: 'healthy', timestamp: new Date().toISOString() });
+});
+
+// Readiness check (verifies PostgreSQL connectivity)
+app.get('/health/ready', async (_req: Request, res: Response) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.json({ status: 'ready', timestamp: new Date().toISOString() });
+  } catch (error) {
+    logger.error('db', 'Readiness check failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    res.status(503).json({ status: 'unavailable', timestamp: new Date().toISOString() });
+  }
 });
 
 // API Routes
@@ -91,17 +110,29 @@ app.use('/api/database', requireApiKey, resetRoutes);
 // Centralized error handler (must be after routes)
 app.use(errorHandler);
 
+function safeDbTarget(dbUrl: string): string {
+  if (!dbUrl) return 'NOT_SET';
+  try {
+    const parsed = new URL(dbUrl);
+    return `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}${parsed.pathname}`;
+  } catch {
+    return 'INVALID_URL';
+  }
+}
+
+let httpServer: Server | null = null;
+
 // Start server
 async function startServer() {
   // Start server immediately regardless of DB status
-  app.listen(PORT, () => {
+  httpServer = app.listen(PORT, () => {
     logger.info('server', `Listening on port ${PORT}`, { env: process.env['NODE_ENV'] || 'development' });
   });
 
   try {
     // Test Prisma connection in background
-    const dbUrl = process.env['DATABASE_URL'] || 'NOT_SET';
-    logger.info('db', 'Connecting to database', { urlPrefix: dbUrl.substring(0, 50) + '...' });
+    const dbUrl = process.env['DATABASE_URL'] || '';
+    logger.info('db', 'Connecting to database', { target: safeDbTarget(dbUrl) });
     await prisma.$connect();
     logger.info('db', 'Database connection established');
   } catch (error) {
@@ -113,17 +144,32 @@ async function startServer() {
   }
 }
 
-// Graceful shutdown
-process.on('SIGINT', async () => {
-  logger.info('server', 'Received SIGINT, shutting down');
-  await prisma.$disconnect();
-  process.exit(0);
-});
+async function shutdown(signal: string) {
+  logger.info('server', `Received ${signal}, shutting down`);
 
-process.on('SIGTERM', async () => {
-  logger.info('server', 'Received SIGTERM, shutting down');
-  await prisma.$disconnect();
-  process.exit(0);
-});
+  const forceTimer = setTimeout(() => {
+    logger.error('server', 'Forced shutdown after timeout');
+    process.exit(1);
+  }, 10_000);
+  forceTimer.unref();
+
+  try {
+    if (httpServer) {
+      await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
+    }
+    await closeDatabase();
+  } catch (err) {
+    logger.error('server', 'Error during shutdown', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  }
+}
+
+// Graceful shutdown
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
 startServer();

@@ -9,15 +9,22 @@
 import type { NextFunction, Request, Response } from 'express';
 import { logger } from '../utils/logger';
 
-const SENSITIVE_BODY_KEYS = new Set(['password', 'token', 'apikey', 'api_key', 'x-api-key']);
+function summarizeBody(body: unknown): unknown {
+  if (body === undefined || body === null) return undefined;
+  if (Array.isArray(body)) return { type: 'array', length: body.length };
+  if (typeof body !== 'object') return { type: typeof body };
 
-function safeBody(body: unknown): unknown {
-  if (!body || typeof body !== 'object') return body;
-  const out: Record<string, unknown> = {};
+  const summary: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
-    out[k] = SENSITIVE_BODY_KEYS.has(k.toLowerCase()) ? '[redacted]' : v;
+    if (Array.isArray(v)) {
+      summary[k] = `[array(${v.length})]`;
+    } else if (v && typeof v === 'object') {
+      summary[k] = '[object]';
+    } else {
+      summary[k] = typeof v;
+    }
   }
-  return out;
+  return summary;
 }
 
 function clientIp(req: Request): string {
@@ -35,7 +42,10 @@ export function requestLogger(req: Request, res: Response, next: NextFunction): 
   const start = Date.now();
   const reqLog = logger.child({ fields: { method: req.method, path: req.path, ip: clientIp(req) } });
 
-  reqLog.debug('http', 'request received', { query: req.query, body: safeBody(req.body) });
+  reqLog.debug('http', 'request received', {
+    queryKeys: Object.keys(req.query),
+    bodySummary: summarizeBody(req.body),
+  });
 
   res.on('finish', () => {
     const durationMs = Date.now() - start;

@@ -28,12 +28,14 @@ router.delete('/:id', asyncHandler(async (req: Request, res: Response) => {
     throw new ApiError(400, 'Invalid session id', { code: 'INVALID_SESSION_ID' });
   }
 
-  const existing = await prisma.treatmentSession.findUnique({ where: { id } });
-  if (!existing) {
-    throw new ApiError(404, 'Session not found', { code: 'SESSION_NOT_FOUND' });
+  try {
+    await prisma.treatmentSession.delete({ where: { id } });
+  } catch (e: unknown) {
+    if ((e as { code?: string })?.code === 'P2025') {
+      throw new ApiError(404, 'Session not found', { code: 'SESSION_NOT_FOUND' });
+    }
+    throw e;
   }
-
-  await prisma.treatmentSession.delete({ where: { id } });
   res.json({
     success: true,
     message: 'Session deleted successfully',

@@ -4,4 +4,3 @@
  */
 
 export * from './api.types';
-export * from './sync.types';

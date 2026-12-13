@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
 import { ApiError } from '../middleware/errorHandler';
 import { CreateInvoiceRequestSchema, TreatmentSchema, validateOrThrow, type CreateInvoiceRequest, type TreatmentInput } from '../schemas/validation.schema';
+import { parsePagination } from '../utils/pagination';
 
 // Get next available invoice number.
 // IMPORTANT: we check the GLOBAL max across all patients, not just this
@@ -56,24 +57,27 @@ export const getNextInvoiceNumber = async (req: Request, res: Response) => {
 
 // Get all invoices
 export const getAllInvoices = async (req: Request, res: Response) => {
-  const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
-  const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : undefined;
+  const pagination = parsePagination(req);
 
-  const invoices = await prisma.invoice.findMany({
-    orderBy: { createdAt: 'desc' },
-    include: { patient: true, treatments: true },
-    ...(page !== undefined && pageSize !== undefined
-      ? { skip: (page - 1) * pageSize, take: pageSize }
-      : {}),
-  });
-
-  const total = await prisma.invoice.count();
+  const [invoices, total] = await Promise.all([
+    prisma.invoice.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: { patient: true, treatments: true },
+      ...(pagination ? { skip: pagination.skip, take: pagination.take } : {}),
+    }),
+    prisma.invoice.count(),
+  ]);
 
   res.json({
     success: true,
     invoices,
-    pagination: page !== undefined && pageSize !== undefined
-      ? { page, pageSize, total, totalPages: Math.ceil(total / pageSize) }
+    pagination: pagination
+      ? {
+          page: pagination.page,
+          pageSize: pagination.pageSize,
+          total,
+          totalPages: Math.ceil(total / pagination.pageSize),
+        }
       : undefined,
   });
 };
@@ -134,7 +138,7 @@ export const getInvoicesByPatient = async (req: Request, res: Response) => {
 // Create invoice with treatments
 export const createInvoice = async (req: Request, res: Response) => {
   // Validate request body using shared Zod schema
-  const { invoiceNumber, patientId, date, diagnosis, notes, paymentMethod, TransactionId, total, paymentStatus, amountPaid, treatments } = validateOrThrow<CreateInvoiceRequest>(
+  const { invoiceNumber, patientId, date, diagnosis, notes, paymentMethod, TransactionId, total, discount, discountType, paymentStatus, amountPaid, treatments } = validateOrThrow<CreateInvoiceRequest>(
     CreateInvoiceRequestSchema,
     req.body
   );
@@ -169,6 +173,8 @@ export const createInvoice = async (req: Request, res: Response) => {
         paymentMethod: paymentMethod || 'Cash',
         TransactionId: TransactionId || null,
         total,
+        discount: discount ?? 0,
+        discountType: discountType || 'amount',
         paymentStatus: paymentStatus || 'unpaid',
         amountPaid: amountPaid ?? 0,
         ...(treatments && treatments.length > 0
@@ -176,6 +182,7 @@ export const createInvoice = async (req: Request, res: Response) => {
               treatments: {
                 create: treatments.map((t) => ({
                   name: t.name,
+                  duration: t.duration || '',
                   sessions: t.sessions,
                   startDate: t.startDate,
                   endDate: t.endDate,
@@ -201,7 +208,7 @@ export const createInvoice = async (req: Request, res: Response) => {
 // Update invoice
 export const updateInvoice = async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { invoiceNumber, patientId, date, diagnosis, total, paymentStatus, amountPaid, treatments } = req.body;
+  const { invoiceNumber, patientId, date, diagnosis, notes, paymentMethod, TransactionId, total, discount, discountType, paymentStatus, amountPaid, treatments } = req.body;
 
   const invoiceId = parseInt(id as string, 10);
   if (Number.isNaN(invoiceId)) {
@@ -232,14 +239,21 @@ export const updateInvoice = async (req: Request, res: Response) => {
   // Update invoice and treatments in a transaction
   const invoice = await prisma.$transaction(async (tx) => {
     // Update invoice
-    const updatedInvoice = await tx.invoice.update({
+    await tx.invoice.update({
       where: { id: invoiceId },
       data: {
-        ...(invoiceNumber && { invoiceNumber }),
-        ...(patientId && { patientId: Number(patientId) }),
-        ...(date && { date }),
+        ...(invoiceNumber !== undefined && { invoiceNumber }),
+        ...(patientId !== undefined && { patientId: Number(patientId) }),
+        ...(date !== undefined && { date }),
         ...(diagnosis !== undefined && { diagnosis }),
-        ...(total && { total: Number(total) }),
+        ...(notes !== undefined && { notes }),
+        ...(paymentMethod !== undefined && { paymentMethod }),
+        ...(TransactionId !== undefined && { TransactionId }),
+        ...(total !== undefined && { total: Number(total) }),
+        ...(discount !== undefined && { discount: Number(discount) }),
+        ...(discountType !== undefined && { discountType }),
+        ...(paymentStatus !== undefined && { paymentStatus }),
+        ...(amountPaid !== undefined && { amountPaid: Number(amountPaid) }),
       },
     });
 
@@ -267,6 +281,7 @@ export const updateInvoice = async (req: Request, res: Response) => {
           data: validatedTreatments.map((t: TreatmentInput) => ({
             invoiceId,
             name: t.name,
+            duration: t.duration || '',
             sessions: Number(t.sessions),
             startDate: t.startDate,
             endDate: t.endDate,
@@ -301,22 +316,21 @@ export const deleteInvoice = async (req: Request, res: Response) => {
     throw new ApiError(400, 'Invalid invoice ID', { code: 'INVALID_INVOICE_ID' });
   }
 
-  // Check if invoice exists and get patientId
-  const existingInvoice = await prisma.invoice.findUnique({
-    where: { id: invoiceId },
-    select: { id: true, patientId: true },
-  });
-
-  if (!existingInvoice) {
-    throw new ApiError(404, 'Invoice not found', { code: 'INVOICE_NOT_FOUND' });
+  // Delete invoice and associated treatments (cascade) in one query
+  let deletedInvoice: { patientId: number };
+  try {
+    deletedInvoice = await prisma.invoice.delete({
+      where: { id: invoiceId },
+      select: { patientId: true },
+    });
+  } catch (e: unknown) {
+    if ((e as { code?: string })?.code === 'P2025') {
+      throw new ApiError(404, 'Invoice not found', { code: 'INVOICE_NOT_FOUND' });
+    }
+    throw e;
   }
 
-  const patientId = existingInvoice.patientId;
-
-  // Delete invoice and associated treatments (cascade)
-  await prisma.invoice.delete({
-    where: { id: invoiceId },
-  });
+  const patientId = deletedInvoice.patientId;
 
   // If this was the patient's last invoice, delete the orphaned patient record
   const remainingInvoices = await prisma.invoice.count({

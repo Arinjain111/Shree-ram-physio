@@ -93,16 +93,48 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     return res.status(err.statusCode).json(payload);
   }
 
+  // Prisma known request errors (avoid leaking raw DB errors as 500s)
+  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    const prismaCode = (err as { code: string }).code;
+    if (prismaCode === 'P2002') {
+      logger.warn(ctx, 'Unique constraint violation', { path: req.path, prismaCode });
+      return res.status(409).json({
+        success: false,
+        message: 'A record with the same unique value already exists',
+        code: 'DUPLICATE_RECORD',
+      });
+    }
+    if (prismaCode === 'P2025') {
+      logger.warn(ctx, 'Record not found', { path: req.path, prismaCode });
+      return res.status(404).json({
+        success: false,
+        message: 'Record not found',
+        code: 'NOT_FOUND',
+      });
+    }
+    if (prismaCode === 'P2003') {
+      logger.warn(ctx, 'Foreign key constraint violation', { path: req.path, prismaCode });
+      return res.status(400).json({
+        success: false,
+        message: 'Referenced record does not exist',
+        code: 'FOREIGN_KEY_ERROR',
+      });
+    }
+  }
+
   // Any other/unexpected error
-  const message = err instanceof Error ? err.message : 'Internal server error';
+  const rawMessage = err instanceof Error ? err.message : 'Internal server error';
   const stack = err instanceof Error ? err.stack : undefined;
-  logger.error(ctx, message, {
+  logger.error(ctx, rawMessage, {
     path: req.path,
     stack,
   });
 
+  const publicMessage =
+    process.env['NODE_ENV'] === 'production' ? 'Internal server error' : rawMessage;
+
   return res.status(500).json({
     success: false,
-    message,
+    message: publicMessage,
   });
 }

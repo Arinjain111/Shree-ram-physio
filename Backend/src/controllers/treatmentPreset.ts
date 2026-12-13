@@ -1,28 +1,32 @@
 import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
-import { ApiError, asyncHandler } from '../middleware/errorHandler';
+import { ApiError } from '../middleware/errorHandler';
 import { PresetSyncRequestSchema, validateOrThrow, type PresetSyncRequest } from '../schemas/validation.schema';
 import { logger } from '../utils/logger';
+import { parsePagination } from '../utils/pagination';
 
 // Get all treatment presets
 export const getAllPresets = async (req: Request, res: Response) => {
-  const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
-  const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : undefined;
+  const pagination = parsePagination(req);
 
-  const presets = await prisma.treatmentPreset.findMany({
-    orderBy: { name: 'asc' },
-    ...(page !== undefined && pageSize !== undefined
-      ? { skip: (page - 1) * pageSize, take: pageSize }
-      : {}),
-  });
-
-  const total = await prisma.treatmentPreset.count();
+  const [presets, total] = await Promise.all([
+    prisma.treatmentPreset.findMany({
+      orderBy: { name: 'asc' },
+      ...(pagination ? { skip: pagination.skip, take: pagination.take } : {}),
+    }),
+    prisma.treatmentPreset.count(),
+  ]);
 
   res.json({
     success: true,
     presets,
-    pagination: page !== undefined && pageSize !== undefined
-      ? { page, pageSize, total, totalPages: Math.ceil(total / pageSize) }
+    pagination: pagination
+      ? {
+          page: pagination.page,
+          pageSize: pagination.pageSize,
+          total,
+          totalPages: Math.ceil(total / pagination.pageSize),
+        }
       : undefined,
   });
 };
@@ -153,18 +157,16 @@ export const deletePreset = async (req: Request, res: Response) => {
     throw new ApiError(400, 'Invalid preset ID');
   }
 
-  // Check if preset exists
-  const existingPreset = await prisma.treatmentPreset.findUnique({
-    where: { id: presetId },
-  });
-
-  if (!existingPreset) {
-    throw new ApiError(404, 'Preset not found', { code: 'PRESET_NOT_FOUND' });
+  try {
+    await prisma.treatmentPreset.delete({
+      where: { id: presetId },
+    });
+  } catch (e: unknown) {
+    if ((e as { code?: string })?.code === 'P2025') {
+      throw new ApiError(404, 'Preset not found', { code: 'PRESET_NOT_FOUND' });
+    }
+    throw e;
   }
-
-  await prisma.treatmentPreset.delete({
-    where: { id: presetId },
-  });
 
   res.json({
     success: true,
@@ -182,25 +184,33 @@ export const syncPresets = async (req: Request, res: Response) => {
     failed: 0,
   };
 
-  for (const preset of presets) {
-    try {
-      // Find existing by NAME since IDs don't match between client (SQLite) and server (Postgres)
-      const existing = await prisma.treatmentPreset.findFirst({
-        where: { name: preset.name },
-      });
+  if (presets.length === 0) {
+    return res.json({ success: true, results });
+  }
 
-      if (existing) {
-        await prisma.treatmentPreset.update({
-          where: { id: existing.id },
-          data: {
-            // Keep name same (it's the key)
-            defaultSessions: preset.defaultSessions,
-            pricePerSession: preset.pricePerSession,
-          },
-        });
-        results.updated++;
-      } else {
-        // Create if not exists
+  const names = [...new Set(presets.map((p) => p.name))];
+  const existingRows = await prisma.treatmentPreset.findMany({
+    where: { name: { in: names } },
+    select: { id: true, name: true },
+  });
+  const existingByName = new Map(existingRows.map((r) => [r.name, r.id]));
+
+  const CONCURRENCY = 10;
+  for (let i = 0; i < presets.length; i += CONCURRENCY) {
+    const chunk = presets.slice(i, i + CONCURRENCY);
+    const settled = await Promise.allSettled(
+      chunk.map(async (preset) => {
+        const existingId = existingByName.get(preset.name);
+        if (existingId !== undefined) {
+          await prisma.treatmentPreset.update({
+            where: { id: existingId },
+            data: {
+              defaultSessions: preset.defaultSessions,
+              pricePerSession: preset.pricePerSession,
+            },
+          });
+          return 'updated' as const;
+        }
         await prisma.treatmentPreset.create({
           data: {
             name: preset.name,
@@ -208,15 +218,26 @@ export const syncPresets = async (req: Request, res: Response) => {
             pricePerSession: preset.pricePerSession,
           },
         });
-        results.created++;
+        return 'created' as const;
+      })
+    );
+
+    for (let j = 0; j < settled.length; j++) {
+      const outcome = settled[j]!;
+      if (outcome.status === 'fulfilled') {
+        if (outcome.value === 'updated') results.updated++;
+        else results.created++;
+      } else {
+        logger.error('presets', 'Error syncing preset', {
+          preset: chunk[j]?.name,
+          error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+        });
+        results.failed++;
       }
-    } catch (error) {
-      logger.error('presets', 'Error syncing preset', { preset: preset?.name, error: error instanceof Error ? error.message : String(error) });
-      results.failed++;
     }
   }
 
-  res.json({
+  return res.json({
     success: true,
     results,
   });
