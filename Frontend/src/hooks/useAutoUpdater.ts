@@ -27,10 +27,10 @@ export function useAutoUpdater() {
     };
     
     // Listen to update status events
-    ipcRenderer.on('update-status', handler);
+    const cleanup = ipcRenderer.on('update-status', handler);
     
     return () => {
-      ipcRenderer.removeListener('update-status', handler);
+      cleanup();
     };
   }, []);
 

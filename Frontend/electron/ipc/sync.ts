@@ -1,10 +1,25 @@
 import { app, ipcMain } from 'electron';
-import { getPrismaClient } from '../database/prisma';
+import { getPrismaClient, disconnectPrisma } from '../database/prisma';
 import { PrismaSyncEngine } from '../sync/prismaSyncEngine';
 import { getBackendUrl } from '../config/backend';
 import { logError } from '../utils/errorLogger';
 import { logger } from '../utils/logger';
+import { clearAllCache } from '../utils/readCache';
 import axios from '../services/http';
+
+async function clearLocalDatabase(prisma: NonNullable<ReturnType<typeof getPrismaClient>>) {
+    await prisma.$transaction(async (tx) => {
+        await tx.treatmentSession.deleteMany();
+        await tx.treatment.deleteMany();
+        await tx.invoice.deleteMany();
+        await tx.patient.deleteMany();
+        await tx.treatmentPreset.deleteMany();
+        await tx.clinicalPreset.deleteMany();
+        await tx.expense.deleteMany();
+        await tx.syncLog.deleteMany();
+    });
+    clearAllCache();
+}
 
 export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
     const prisma = getPrismaClient();
@@ -25,9 +40,7 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
 
             const result = await syncEngine.performSync(true);
 
-            // Reset auto-sync timer after manual sync (restart 30-minute countdown)
             if (result.success) {
-                syncEngine.resetAutoSyncTimer(30 * 60 * 1000); // 30 minutes
                 return { success: true, result };
             }
 
@@ -107,6 +120,7 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
         if (syncEngine) {
             syncEngine.stopAutoSync();
         }
+        await disconnectPrisma();
         setImmediate(() => {
             app.exit(0);
         });
@@ -133,21 +147,7 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
             }
 
             logger.warn('sync', 'Resetting local database');
-
-            // Delete all records in transaction
-            await prisma.$transaction(async (tx) => {
-                const deletedTreatments = await tx.treatment.deleteMany();
-                logger.debug('sync', 'Deleted treatments', { count: deletedTreatments.count });
-
-                const deletedInvoices = await tx.invoice.deleteMany();
-                logger.debug('sync', 'Deleted invoices', { count: deletedInvoices.count });
-
-                const deletedPatients = await tx.patient.deleteMany();
-                logger.debug('sync', 'Deleted patients', { count: deletedPatients.count });
-
-                const deletedPresets = await tx.treatmentPreset.deleteMany();
-                logger.debug('sync', 'Deleted treatment presets', { count: deletedPresets.count });
-            });
+            await clearLocalDatabase(prisma);
 
             logger.info('sync', 'Local database reset successfully');
             return { success: true, message: 'Local database reset successfully' };
@@ -242,29 +242,11 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
             }
 
             logger.info('sync', 'Step 2: resetting local database');
-            await prisma.$transaction(async (tx) => {
-                const deletedTreatments = await tx.treatment.deleteMany();
-                logger.debug('sync', 'Deleted local treatments', { count: deletedTreatments.count });
-
-                const deletedInvoices = await tx.invoice.deleteMany();
-                logger.debug('sync', 'Deleted local invoices', { count: deletedInvoices.count });
-
-                const deletedPatients = await tx.patient.deleteMany();
-                logger.debug('sync', 'Deleted local patients', { count: deletedPatients.count });
-
-                const deletedPresets = await tx.treatmentPreset.deleteMany();
-                logger.debug('sync', 'Deleted local treatment presets', { count: deletedPresets.count });
-            });
+            await clearLocalDatabase(prisma);
             logger.info('sync', 'Local database reset successfully');
 
             // Step 3: Wait a moment to ensure everything is committed
             await new Promise(resolve => setTimeout(resolve, 1000));
-
-            // Step 4: Resume auto-sync
-            if (syncEngine) {
-                logger.info('sync', 'Resuming auto-sync');
-                syncEngine.startAutoSync(30 * 60 * 1000); // 30 minutes
-            }
 
             logger.info('sync', 'All databases reset successfully');
             return {
@@ -272,11 +254,6 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
                 message: 'All databases (local and cloud) reset successfully'
             };
         } catch (error: any) {
-            // Resume auto-sync even if reset failed
-            if (syncEngine) {
-                syncEngine.startAutoSync(30 * 60 * 1000);
-            }
-
             logger.error('sync', 'Reset all databases failed', { error: error?.message ?? String(error) });
             logError('Reset all databases', error);
             return {

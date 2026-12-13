@@ -34,10 +34,9 @@ const Settings = () => {
   };
 
   useEffect(() => {
-    loadSyncStatus();
-    if (activeCategory !== 'sync') return;
-    const interval = setInterval(loadSyncStatus, 60000); // Poll every 60s while on sync tab to conserve server compute
-    return () => clearInterval(interval);
+    if (activeCategory === 'sync') {
+      loadSyncStatus();
+    }
   }, [activeCategory]);
 
   useEffect(() => {

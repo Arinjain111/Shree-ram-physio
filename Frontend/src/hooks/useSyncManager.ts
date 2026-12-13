@@ -80,7 +80,7 @@ export const useSyncManager = () => {
     useEffect(() => {
         loadDatabaseStats();
 
-        const handleSyncCompleted = (_event: any, data: any) => {
+        const handleSyncCompleted = (data: any) => {
             if (data?.timestamp) setLastSyncTime(data.timestamp);
             loadDatabaseStats();
         };
@@ -90,11 +90,11 @@ export const useSyncManager = () => {
             loadDatabaseStats();
         };
 
-        ipcRenderer.on('sync-completed', handleSyncCompleted);
+        const cleanupSyncCompleted = ipcRenderer.on('sync-completed', handleSyncCompleted);
         window.addEventListener('invoices-updated', handleManualSyncEvent);
 
         return () => {
-            ipcRenderer.removeListener('sync-completed', handleSyncCompleted);
+            cleanupSyncCompleted();
             window.removeEventListener('invoices-updated', handleManualSyncEvent);
         };
     }, [loadDatabaseStats]);

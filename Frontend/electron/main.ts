@@ -16,9 +16,6 @@ declare const MAIN_WINDOW_VITE_NAME: string;
 // Early diagnostics
 logger.info('main', 'starting process', { pid: process.pid, argv: process.argv, cwd: process.cwd() });
 
-// Suppress Node.js warnings
-process.removeAllListeners('warning');
-
 // Enable GPU rasterization and zero-copy rendering for fast boot & smooth UI
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
@@ -38,6 +35,56 @@ dotenv.config();
 let mainWindow: BrowserWindow | null = null;
 let syncEngine: PrismaSyncEngine | null = null;
 let isExiting = false;
+let isShuttingDown = false;
+
+async function handleShutdownWithSync(): Promise<void> {
+  if (isShuttingDown || isExiting) return;
+  isShuttingDown = true;
+
+  if (syncEngine) {
+    try {
+      const summary = await syncEngine.getPendingSummary();
+      if (summary.total > 0 && mainWindow && !mainWindow.isDestroyed()) {
+        const isConnected = await syncEngine.checkConnectivity();
+        mainWindow.webContents.send('show-exit-sync-dialog', {
+          isConnected,
+          summary,
+        });
+
+        if (isConnected) {
+          try {
+            const result = await syncEngine.performSync(true);
+            logger.info('app', 'Shutdown sync finished', { result: result.message });
+          } catch (err) {
+            logger.warn('app', 'Shutdown sync encountered error, exiting anyway', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          isExiting = true;
+          syncEngine.stopAutoSync();
+          await disconnectPrisma();
+          app.exit(0);
+        } else {
+          // Wait for user decision in ShutdownSyncModal (Retry or Close Anyway)
+          isShuttingDown = false;
+        }
+        return;
+      }
+    } catch (err) {
+      logger.warn('app', 'Error checking pending count during shutdown', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  isExiting = true;
+  if (syncEngine) {
+    syncEngine.stopAutoSync();
+    syncEngine = null;
+  }
+  await disconnectPrisma();
+  app.exit(0);
+}
 
 // Ensure single instance
 const gotTheLock = app.requestSingleInstanceLock();
@@ -67,7 +114,6 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
-      webSecurity: false,
     },
   });
 
@@ -156,52 +202,12 @@ function createWindow() {
     logger.error('main', 'did-fail-load', { errorCode, errorDescription, validatedURL });
   });
 
-  mainWindow.on('close', async (e) => {
+  mainWindow.on('close', (e) => {
     if (isExiting) {
       return;
     }
-
-    if (syncEngine) {
-      try {
-        const summary = await syncEngine.getPendingSummary();
-        if (summary.total > 0) {
-          e.preventDefault();
-          const isConnected = await syncEngine.checkConnectivity();
-          mainWindow?.webContents.send('show-exit-sync-dialog', {
-            isConnected,
-            summary,
-          });
-
-          if (isConnected) {
-            // Kick off background sync while renderer displays live progress
-            syncEngine.performSync(true)
-              .then(async (result) => {
-                logger.info('app', 'Shutdown sync finished', { result: result.message });
-                isExiting = true;
-                syncEngine?.stopAutoSync();
-                await disconnectPrisma();
-                app.exit(0);
-              })
-              .catch(async (err) => {
-                logger.warn('app', 'Shutdown sync encountered error, exiting anyway', {
-                  error: err instanceof Error ? err.message : String(err)
-                });
-                isExiting = true;
-                syncEngine?.stopAutoSync();
-                await disconnectPrisma();
-                app.exit(0);
-              });
-          }
-          return;
-        }
-      } catch (err) {
-        logger.warn('app', 'Error checking pending count during window close', {
-          error: err instanceof Error ? err.message : String(err)
-        });
-      }
-    }
-
-    isExiting = true;
+    e.preventDefault();
+    void handleShutdownWithSync();
   });
 
   mainWindow.on('closed', () => {
@@ -231,9 +237,8 @@ app.whenReady().then(async () => {
   syncEngine = new PrismaSyncEngine(backendUrl);
   registerIpcHandlers(syncEngine);
 
-  // 4. Deferred background tasks (updates & periodic auto-sync)
+  // 4. Deferred background tasks (updates & launch sync; shutdown sync runs on close)
   setupAutoUpdates();
-  syncEngine.startAutoSync(10 * 60 * 1000);
   setTimeout(() => {
     syncEngine?.performSync().catch((err) => {
       logger.warn('sync', 'Initial sync notice', { error: err instanceof Error ? err.message : String(err) });
@@ -241,43 +246,12 @@ app.whenReady().then(async () => {
   }, 2500);
 });
 
-app.on('before-quit', async (event) => {
+app.on('before-quit', (event) => {
   if (isExiting) {
     return;
   }
-
-  if (syncEngine) {
-    try {
-      const summary = await syncEngine.getPendingSummary();
-      if (summary.total > 0 && mainWindow && !mainWindow.isDestroyed()) {
-        event.preventDefault();
-        const isConnected = await syncEngine.checkConnectivity();
-        mainWindow.webContents.send('show-exit-sync-dialog', {
-          isConnected,
-          summary,
-        });
-
-        if (isConnected) {
-          syncEngine.performSync(true).finally(async () => {
-            isExiting = true;
-            syncEngine?.stopAutoSync();
-            await disconnectPrisma();
-            app.exit(0);
-          });
-        }
-        return;
-      }
-    } catch (e) {
-      logger.warn('app', 'Before-quit check failed', { error: String(e) });
-    }
-  }
-
-  isExiting = true;
-  if (syncEngine) {
-    syncEngine.stopAutoSync();
-    syncEngine = null;
-  }
-  await disconnectPrisma();
+  event.preventDefault();
+  void handleShutdownWithSync();
 });
 
 app.on('window-all-closed', () => {

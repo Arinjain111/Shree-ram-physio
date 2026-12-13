@@ -136,32 +136,47 @@ export function registerClinicalHandlers() {
         totalFetched += cloudPresets.length;
         logger.debug('clinical', 'Received clinical presets from cloud', { category, count: cloudPresets.length });
 
-        for (const cloudPreset of cloudPresets) {
-          const localPreset = await prisma.clinicalPreset.findFirst({
-            where: { name: cloudPreset.name, category },
-          });
+        const names = [...new Set<string>(cloudPresets.map((p: any) => p.name).filter((n: unknown): n is string => typeof n === 'string' && n.length > 0))];
+        const existingRows = names.length > 0
+          ? await prisma.clinicalPreset.findMany({
+              where: { category, name: { in: names } },
+              select: { id: true, name: true, frequency: true },
+            })
+          : [];
+        const existingByName = new Map(existingRows.map((r) => [r.name, r]));
+        const ops: any[] = [];
 
+        for (const cloudPreset of cloudPresets) {
+          const localPreset = existingByName.get(cloudPreset.name);
           if (localPreset) {
             if (localPreset.frequency !== cloudPreset.frequency) {
-              await prisma.clinicalPreset.update({
-                where: { id: localPreset.id },
-                data: { frequency: cloudPreset.frequency },
-              });
+              ops.push(
+                prisma.clinicalPreset.update({
+                  where: { id: localPreset.id },
+                  data: { frequency: cloudPreset.frequency },
+                })
+              );
               totalUpdated++;
             } else {
               totalUnchanged++;
             }
           } else {
-            await prisma.clinicalPreset.create({
-              data: {
-                name: cloudPreset.name,
-                category,
-                frequency: cloudPreset.frequency ?? 0,
-                syncStatus: 'SYNCED',
-              },
-            });
+            ops.push(
+              prisma.clinicalPreset.create({
+                data: {
+                  name: cloudPreset.name,
+                  category,
+                  frequency: cloudPreset.frequency ?? 0,
+                  syncStatus: 'SYNCED',
+                },
+              })
+            );
             totalCreated++;
           }
+        }
+
+        if (ops.length > 0) {
+          await prisma.$transaction(ops);
         }
       }
 

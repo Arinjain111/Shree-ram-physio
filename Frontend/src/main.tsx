@@ -8,18 +8,47 @@ import { logger } from '@/utils/logger';
 import App from './App';
 import './index.css'
 
-// Global Error Handler for Startup Debugging
+// Global Error Handler for Startup Debugging (uses textContent to prevent XSS)
 window.onerror = function(message, source, lineno, colno, error) {
   const errDiv = document.createElement('div');
   errDiv.style.position = 'fixed';
   errDiv.style.top = '0';
   errDiv.style.left = '0';
   errDiv.style.width = '100%';
-  errDiv.style.backgroundColor = 'red';
+  errDiv.style.backgroundColor = '#b91c1c';
   errDiv.style.color = 'white';
-  errDiv.style.padding = '20px';
+  errDiv.style.padding = '16px 20px';
   errDiv.style.zIndex = '9999';
-  errDiv.innerHTML = `<h3>Startup Error</h3><pre>${message}\n${source}:${lineno}:${colno}\n${error?.stack}</pre>`;
+
+  const header = document.createElement('div');
+  header.style.display = 'flex';
+  header.style.justifyContent = 'space-between';
+  header.style.alignItems = 'center';
+
+  const title = document.createElement('h3');
+  title.style.margin = '0';
+  title.textContent = 'Application Error';
+
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = 'Dismiss';
+  closeBtn.style.background = 'rgba(255,255,255,0.2)';
+  closeBtn.style.border = 'none';
+  closeBtn.style.color = 'white';
+  closeBtn.style.padding = '4px 10px';
+  closeBtn.style.borderRadius = '6px';
+  closeBtn.style.cursor = 'pointer';
+  closeBtn.onclick = () => errDiv.remove();
+
+  header.appendChild(title);
+  header.appendChild(closeBtn);
+
+  const pre = document.createElement('pre');
+  pre.style.marginTop = '8px';
+  pre.style.whiteSpace = 'pre-wrap';
+  pre.textContent = `${String(message)}\n${source ?? ''}:${lineno ?? 0}:${colno ?? 0}\n${error?.stack ?? ''}`;
+
+  errDiv.appendChild(header);
+  errDiv.appendChild(pre);
   document.body.appendChild(errDiv);
 };
 

@@ -84,8 +84,13 @@ const ShutdownSyncModal: React.FC = () => {
           stage: 'uploading',
           message: 'Connection restored! Starting synchronization...',
         }));
-        // Trigger manual sync
-        await window.electronAPI.invoke('sync-now');
+        // Trigger manual sync and exit once complete
+        const syncRes = await window.electronAPI.invoke('sync-now') as { success?: boolean };
+        if (syncRes?.success) {
+          setTimeout(() => {
+            void window.electronAPI?.invoke('force-close-app');
+          }, 600);
+        }
       } else {
         setIsConnected(false);
       }

@@ -91,10 +91,10 @@ const SyncProgressHUD: React.FC = () => {
               setIsVisible(false);
             }, 4000);
           } else {
-            // Safety watchdog: auto-hide if no updates within 10s
+            // Safety watchdog: auto-hide if no updates within 60s (covers Azure F1 cold starts)
             dismissTimer = setTimeout(() => {
               setIsVisible(false);
-            }, 10000);
+            }, 60000);
           }
         }
       });

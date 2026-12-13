@@ -56,46 +56,55 @@ export function registerPresetHandlers() {
                 unchanged: 0
             };
 
-            // Merge cloud presets with local database
+            // Merge cloud presets with local database in a single batched transaction
+            const names = [...new Set<string>(cloudPresets.map((p: any) => p.name).filter((n: unknown): n is string => typeof n === 'string' && n.length > 0))];
+            const existingRows = names.length > 0
+                ? await prisma.treatmentPreset.findMany({
+                    where: { name: { in: names } },
+                    select: { id: true, name: true, defaultSessions: true, pricePerSession: true }
+                })
+                : [];
+            const existingByName = new Map(existingRows.map(r => [r.name, r]));
+            const ops: any[] = [];
+
             for (const cloudPreset of cloudPresets) {
-                // Check if preset exists locally by name (presets don't have cloudId field)
-                const localPreset = await prisma.treatmentPreset.findFirst({
-                    where: {
-                        name: cloudPreset.name
-                    }
-                });
+                const localPreset = existingByName.get(cloudPreset.name);
 
                 if (localPreset) {
-                    // Update if different
                     const needsUpdate =
                         localPreset.defaultSessions !== cloudPreset.defaultSessions ||
                         localPreset.pricePerSession !== cloudPreset.pricePerSession;
 
                     if (needsUpdate) {
-                        await prisma.treatmentPreset.update({
-                            where: { id: localPreset.id },
-                            data: {
-                                defaultSessions: cloudPreset.defaultSessions,
-                                pricePerSession: cloudPreset.pricePerSession
-                            }
-                        });
+                        ops.push(
+                            prisma.treatmentPreset.update({
+                                where: { id: localPreset.id },
+                                data: {
+                                    defaultSessions: cloudPreset.defaultSessions,
+                                    pricePerSession: cloudPreset.pricePerSession
+                                }
+                            })
+                        );
                         stats.updated++;
-                        logInfo('Preset sync', `Updated: ${cloudPreset.name}`);
                     } else {
                         stats.unchanged++;
                     }
                 } else {
-                    // Create new preset
-                    await prisma.treatmentPreset.create({
-                        data: {
-                            name: cloudPreset.name,
-                            defaultSessions: cloudPreset.defaultSessions,
-                            pricePerSession: cloudPreset.pricePerSession
-                        }
-                    });
+                    ops.push(
+                        prisma.treatmentPreset.create({
+                            data: {
+                                name: cloudPreset.name,
+                                defaultSessions: cloudPreset.defaultSessions,
+                                pricePerSession: cloudPreset.pricePerSession
+                            }
+                        })
+                    );
                     stats.created++;
-                    logInfo('Preset sync', `Created: ${cloudPreset.name}`);
                 }
+            }
+
+            if (ops.length > 0) {
+                await prisma.$transaction(ops);
             }
 
             logSuccess('Preset sync', `${stats.created} created, ${stats.updated} updated`);

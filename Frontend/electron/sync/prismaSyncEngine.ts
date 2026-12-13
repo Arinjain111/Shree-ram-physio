@@ -12,6 +12,7 @@ export class PrismaSyncEngine {
   private syncInterval: NodeJS.Timeout | null = null;
   private isSyncing: boolean = false;
   private pendingSync: boolean = false;
+  private activeSyncPromise: Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> | null = null;
 
   // Azure App Service Free (F1) can cold-start in 15-45s; keep these generous.
   private static readonly HEALTH_TIMEOUT_MS = 45_000;
@@ -71,7 +72,7 @@ export class PrismaSyncEngine {
   /**
    * Smart Polling: Check if sync is needed
    */
-  private async shouldSync(): Promise<{ shouldSync: boolean; message?: string; lastSyncTime?: string }> {
+  private async shouldSync(): Promise<{ shouldSync: boolean; statusCheckFailed?: boolean; message?: string; lastSyncTime?: string }> {
     try {
       // Check for local pending changes
       const pendingCount = await this.prisma.$transaction([
@@ -103,13 +104,13 @@ export class PrismaSyncEngine {
 
       if (statusResponse.data.success) {
         const serverLastModified = new Date(statusResponse.data.lastModified).getTime();
-        const localLastSync = new Date(lastSync.createdAt).getTime();
+        const localLastSync = new Date(lastSync.syncedAt ?? lastSync.createdAt).getTime();
 
         if (serverLastModified <= localLastSync) {
           return {
             shouldSync: false,
             message: 'Skipped (No updates)',
-            lastSyncTime: lastSync.createdAt.toISOString()
+            lastSyncTime: (lastSync.syncedAt ?? lastSync.createdAt).toISOString()
           };
         }
         return { shouldSync: true, message: 'Server updates detected' };
@@ -118,15 +119,16 @@ export class PrismaSyncEngine {
       // If status check didn't succeed and there are no local changes, skip rather than forcing a heavy full sync
       return {
         shouldSync: false,
-        message: 'Skipped (Status check inconclusive)',
-        lastSyncTime: lastSync.createdAt.toISOString(),
+        statusCheckFailed: true,
+        message: 'Cloud status check unavailable — sync deferred',
+        lastSyncTime: (lastSync.syncedAt ?? lastSync.createdAt).toISOString(),
       };
 
     } catch (error) {
       logger.warn('sync', 'Status check failed, skipping sync (no local changes)', {
         error: error instanceof Error ? error.message : String(error),
       });
-      return { shouldSync: false, message: 'Skipped (Status check failed)' };
+      return { shouldSync: false, statusCheckFailed: true, message: 'Cloud status check unavailable — sync deferred' };
     }
   }
 
@@ -135,11 +137,30 @@ export class PrismaSyncEngine {
    */
   async performSync(force: boolean = false): Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> {
     if (this.isSyncing) {
-      if (!force) { this.pendingSync = true; }
-      logger.debug('sync', 'Skipped — sync already in progress', { queued: !force });
-      return { success: true, message: !force ? 'Sync queued' : 'Sync already in progress' };
+      if (!force) {
+        this.pendingSync = true;
+        logger.debug('sync', 'Skipped — sync already in progress', { queued: true });
+        return { success: true, message: 'Sync queued' };
+      }
+
+      // Forced sync (e.g. shutdown or manual): wait for the in-flight sync to finish
+      // instead of returning early while DB writes are still active.
+      if (this.activeSyncPromise) {
+        logger.debug('sync', 'Waiting for in-flight sync before forced sync');
+        const inFlightResult = await this.activeSyncPromise;
+        const remaining = await this.getPendingSummary();
+        if (remaining.total === 0) {
+          return inFlightResult;
+        }
+      }
     }
 
+    const runPromise = this.executeSync(force);
+    this.activeSyncPromise = runPromise;
+    return runPromise;
+  }
+
+  private async executeSync(force: boolean): Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> {
     this.isSyncing = true;
     this.notifyProgress({
       stage: 'preparing',
@@ -205,12 +226,29 @@ export class PrismaSyncEngine {
       logger.debug('sync', 'Checking sync status');
 
       // Run Smart Polling Check (Skip if forced)
-      let check: { shouldSync: boolean; message?: string; lastSyncTime?: string } = { shouldSync: true, message: 'Forced sync' };
+      let check: { shouldSync: boolean; statusCheckFailed?: boolean; message?: string; lastSyncTime?: string } = { shouldSync: true, message: 'Forced sync' };
       if (!force) {
         check = await this.shouldSync();
       }
 
       if (!check.shouldSync) {
+        if (check.statusCheckFailed) {
+          const deferredMsg = check.message || 'Cloud status check unavailable — sync deferred';
+          logger.warn('sync', deferredMsg);
+          this.notifyProgress({
+            stage: 'error',
+            completed: 0,
+            total: 0,
+            percent: 100,
+            message: deferredMsg,
+          });
+          return {
+            success: false,
+            message: deferredMsg,
+            lastSyncTime: check.lastSyncTime
+          };
+        }
+
         logger.debug('sync', `Skipping: ${check.message}`);
         this.notifyProgress({
           stage: 'completed',
@@ -233,13 +271,14 @@ export class PrismaSyncEngine {
 
       logger.info('sync', 'Starting sync', { reason: check.message });
 
-      // Determine incremental sync cursor.
+      // Determine incremental sync cursor from serverTimestamp stored in syncedAt.
       // If forced or no prior successful sync, backend will return ALL records.
       const lastSuccessfulSync = await this.prisma.syncLog.findFirst({
         where: { status: 'success' },
         orderBy: { createdAt: 'desc' }
       });
-      const lastSyncTime = force ? null : (lastSuccessfulSync?.createdAt?.toISOString() ?? null);
+      const cursorDate = lastSuccessfulSync?.syncedAt ?? lastSuccessfulSync?.createdAt;
+      const lastSyncTime = force ? null : (cursorDate?.toISOString() ?? null);
 
       // === SELF-HEALING: Clean corrupted/duplicate cloud IDs and empty string UHIDs ===
       try {
@@ -569,6 +608,19 @@ export class PrismaSyncEngine {
       );
 
       const { synced, updates } = response.data;
+      const syncWarnings: string[] = [];
+      const backendFailed = response.data.failed as
+        | { patients?: number; invoices?: number; treatments?: number; treatmentSessions?: number }
+        | undefined;
+      const backendFailedCount =
+        (backendFailed?.patients || 0) +
+        (backendFailed?.invoices || 0) +
+        (backendFailed?.treatments || 0) +
+        (backendFailed?.treatmentSessions || 0);
+      if (backendFailedCount > 0) {
+        const backendErrs = Array.isArray(response.data.errors) ? response.data.errors : [];
+        syncWarnings.push(`${backendFailedCount} record(s) failed on server${backendErrs.length ? `: ${backendErrs[0]}` : ''}`);
+      }
 
       logger.debug('sync', 'Backend response received', {
         synced: {
@@ -1201,7 +1253,9 @@ export class PrismaSyncEngine {
               }
               logger.info('sync', 'Uploaded local clinical presets to cloud', { count: localClinicalPresets.length });
             } catch (err) {
-              logger.warn('sync', 'Failed to upload local clinical presets to cloud', { error: String(err) });
+              const msg = err instanceof Error ? err.message : String(err);
+              logger.warn('sync', 'Failed to upload local clinical presets to cloud', { error: msg });
+              syncWarnings.push(`Clinical preset upload failed: ${msg}`);
             }
           } else if (cloudClinical.length > 0) {
             const clinicalOps: any[] = [];
@@ -1231,31 +1285,64 @@ export class PrismaSyncEngine {
           }
         }
       } catch (presetError) {
-        logger.debug('sync', 'Preset sync partial notice', { error: presetError instanceof Error ? presetError.message : String(presetError) });
+        const msg = presetError instanceof Error ? presetError.message : String(presetError);
+        logger.warn('sync', 'Preset sync partial failure', { error: msg });
+        syncWarnings.push(`Preset sync failed: ${msg}`);
       }
 
-      // Log successful sync
+      const hasPartialFailures = syncWarnings.length > 0;
+      const serverCursor = response.data.serverTimestamp ? new Date(response.data.serverTimestamp) : new Date();
+
+      // Record 'partial' if any records or presets failed so incremental cursor doesn't advance past failures
       await this.prisma.syncLog.create({
         data: {
           tableName: 'all',
           recordId: 0,
           operation: 'SYNC',
-          status: 'success',
-          syncedAt: new Date()
+          status: hasPartialFailures ? 'partial' : 'success',
+          errorMessage: hasPartialFailures ? syncWarnings.join('; ') : null,
+          syncedAt: serverCursor
         }
       });
 
-      const syncTime = new Date().toISOString();
+      const syncTime = serverCursor.toISOString();
       const totalDownloaded = (updates.patients?.length || 0) + (updates.invoices?.length || 0) + (updates.treatments?.length || 0)
         + (updates.treatmentSessions?.length || 0);
       const totalUploaded = synced.patients.length + synced.invoices.length + synced.treatments.length
         + (synced.treatmentSessions?.length || 0);
 
       clearAllCache();
-      logger.info('sync', 'Sync completed', {
+      logger.info('sync', hasPartialFailures ? 'Sync completed with partial failures' : 'Sync completed', {
         uploaded: { total: totalUploaded, patients: synced.patients.length, invoices: synced.invoices.length, treatments: synced.treatments.length, treatmentSessions: synced.treatmentSessions?.length || 0 },
         downloaded: { total: totalDownloaded, patients: updates.patients?.length || 0, invoices: updates.invoices?.length || 0, treatments: updates.treatments?.length || 0, treatmentSessions: updates.treatmentSessions?.length || 0 },
+        warnings: syncWarnings,
       });
+
+      if (hasPartialFailures) {
+        const partialMsg = `Sync completed with ${syncWarnings.length} issue(s): ${syncWarnings[0]}`;
+        this.notifyProgress({
+          stage: 'error',
+          completed: totalUploaded,
+          total: totalUploaded + backendFailedCount,
+          percent: 100,
+          message: partialMsg,
+        });
+        this.notifyRenderer('sync-failed', {
+          message: partialMsg,
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          success: false,
+          message: partialMsg,
+          lastSyncTime: syncTime,
+          stats: {
+            uploaded: totalUploaded,
+            downloaded: totalDownloaded,
+            presets: presetStats,
+          },
+          errors: syncWarnings,
+        };
+      }
 
       // Notify renderer process about sync completion
       this.notifyRenderer('sync-completed', {
@@ -1340,6 +1427,7 @@ export class PrismaSyncEngine {
       };
     } finally {
       this.isSyncing = false;
+      this.activeSyncPromise = null;
       if (this.pendingSync) {
         this.pendingSync = false;
         logger.debug('sync', 'Running queued sync');
@@ -1418,9 +1506,7 @@ export class PrismaSyncEngine {
       this.prisma.treatmentSession.count({ where: { syncStatus: 'PENDING' } }),
     ]);
 
-    // Central data metric tracks primary clinical records (patients + invoices).
-    // Child treatments and sessions sync automatically alongside them.
-    const total = patients + invoices;
+    const total = patients + invoices + treatments + treatmentSessions;
     return {
       total,
       patients,
@@ -1483,7 +1569,7 @@ export class PrismaSyncEngine {
     let serverStatus = 'Offline';
     try {
       const start = Date.now();
-      const res = await http.get(`${this.backendUrl}/health`, { timeout: 3000 });
+      await http.get(`${this.backendUrl}/health`, { timeout: PrismaSyncEngine.HEALTH_TIMEOUT_MS });
       latencyMs = Date.now() - start;
       connected = true;
       serverStatus = 'Online';
@@ -1501,8 +1587,7 @@ export class PrismaSyncEngine {
     }
 
     return {
-      // Primary data metric tracks core clinical records (patients + invoices); child treatments/sessions are synced automatically
-      pendingChanges: pendingPatients + pendingInvoices,
+      pendingChanges: pendingPatients + pendingInvoices + pendingTreatments + pendingSessions,
       patients: pendingPatients,
       invoices: pendingInvoices,
       treatments: pendingTreatments,

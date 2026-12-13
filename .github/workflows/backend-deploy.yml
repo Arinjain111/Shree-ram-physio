@@ -9,6 +9,10 @@ on:
       - '.github/workflows/backend-deploy.yml'
   workflow_dispatch:
 
+concurrency:
+  group: backend-deploy-prod
+  cancel-in-progress: false
+
 env:
   NODE_VERSION: '22.x'
   RESOURCE_GROUP: Shree-Ram-Physio
@@ -141,7 +145,14 @@ jobs:
             HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$HEALTH_URL" || echo "000")
             echo "Health probe attempt $i: HTTP $HTTP_CODE"
             if [ "$HTTP_CODE" = "200" ]; then
-              echo "Backend is online, healthy, and reachable!"
+              echo "Backend is online and healthy! Checking database readiness (/health/ready)..."
+              READY_CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://$WEBAPP_NAME.azurewebsites.net/health/ready" || echo "000")
+              echo "Readiness probe: HTTP $READY_CODE"
+              if [ "$READY_CODE" != "200" ]; then
+                echo "::error::Readiness check (/health/ready) failed with HTTP $READY_CODE (database unreachable)."
+                exit 1
+              fi
+              echo "Database readiness confirmed!"
               exit 0
             fi
             sleep 5

@@ -12,12 +12,20 @@ import {
 import { logger } from '../utils/logger';
 
 interface SyncResult {
+  serverTimestamp: string;
   synced: {
     patients: Array<{ localId?: number; cloudId: number }>;
     invoices: Array<{ localId?: number; cloudId: number; originalNumber?: string; newNumber?: string }>;
     treatments: Array<{ localId?: number; cloudId: number }>;
     treatmentSessions: Array<{ localId?: number; cloudId: number }>;
   };
+  failed: {
+    patients: number;
+    invoices: number;
+    treatments: number;
+    treatmentSessions: number;
+  };
+  errors: string[];
   updates: {
     patients: Array<{
       id: number;
@@ -147,12 +155,20 @@ export const syncData = async (req: Request, res: Response) => {
 
   try {
     const result: SyncResult = {
+      serverTimestamp: new Date().toISOString(),
       synced: {
         patients: [],
         invoices: [],
         treatments: [],
         treatmentSessions: [],
       },
+      failed: {
+        patients: 0,
+        invoices: 0,
+        treatments: 0,
+        treatmentSessions: 0,
+      },
+      errors: [],
       updates: {
         patients: [],
         invoices: [],
@@ -160,6 +176,13 @@ export const syncData = async (req: Request, res: Response) => {
         treatmentSessions: [],
       },
       conflicts: [],
+    };
+    const recordFailure = (entity: keyof SyncResult['failed'], label: string, err: unknown) => {
+      result.failed[entity]++;
+      if (result.errors.length < 20) {
+        const msg = err instanceof Error ? err.message : String(err);
+        result.errors.push(`${entity} (${label}): ${msg}`);
+      }
     };
     const patientIdMap = new Map<number, number>();
     const invoiceIdMap = new Map<number, number>();
@@ -245,8 +268,10 @@ export const syncData = async (req: Request, res: Response) => {
           });
         },
         (p, err) => {
+          const label = `${p?.firstName} ${p?.lastName}`.trim() || String(p?.id ?? 'unknown');
+          recordFailure('patients', label, err);
           log.error('sync', 'Failed to sync patient', {
-            name: `${p?.firstName} ${p?.lastName}`,
+            name: label,
             error: err instanceof Error ? err.message : String(err),
           });
         }
@@ -341,6 +366,7 @@ export const syncData = async (req: Request, res: Response) => {
           }
         },
         ({ invoice }, err) => {
+          recordFailure('invoices', invoice?.invoiceNumber || String(invoice?.id ?? 'unknown'), err);
           log.error('sync', 'Failed to sync invoice', {
             invoiceNumber: invoice?.invoiceNumber,
             error: err instanceof Error ? err.message : String(err),
@@ -427,6 +453,7 @@ export const syncData = async (req: Request, res: Response) => {
           }
         },
         ({ treatment }, err) => {
+          recordFailure('treatments', treatment?.name || String(treatment?.id ?? 'unknown'), err);
           log.error('sync', 'Failed to sync treatment', {
             name: treatment?.name,
             error: err instanceof Error ? err.message : String(err),
@@ -533,6 +560,7 @@ export const syncData = async (req: Request, res: Response) => {
           });
         },
         ({ session }, err) => {
+          recordFailure('treatmentSessions', `t=${session?.treatmentId}#${session?.sessionNumber}`, err);
           log.error('sync', 'Failed to sync treatment session', {
             treatmentId: session?.treatmentId,
             sessionNumber: session?.sessionNumber,
@@ -554,6 +582,10 @@ export const syncData = async (req: Request, res: Response) => {
     log.debug('sync', lastSyncTime ? 'Fetching incremental updates' : 'Fetching full cloud snapshot', {
       since: lastSyncTime,
     });
+
+    // Capture server timestamp right before fetching updates so no writes made
+    // after the snapshot can fall behind the client's next incremental cursor.
+    result.serverTimestamp = new Date().toISOString();
 
     const [updatedPatients, updatedInvoices, updatedTreatments, updatedSessions] = await Promise.all([
       prisma.patient.findMany({ where: whereClause, orderBy: { updatedAt: 'desc' } }),
