@@ -12,7 +12,18 @@ export class PrismaSyncEngine {
   private syncInterval: NodeJS.Timeout | null = null;
   private isSyncing: boolean = false;
   private pendingSync: boolean = false;
+  private isShuttingDown: boolean = false;
   private activeSyncPromise: Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> | null = null;
+
+  public async waitForActiveSync(shuttingDown: boolean = true): Promise<void> {
+    if (shuttingDown) {
+      this.isShuttingDown = true;
+      this.pendingSync = false;
+    }
+    if (this.activeSyncPromise) {
+      await this.activeSyncPromise.catch(() => {});
+    }
+  }
 
   // Azure App Service Free (F1) can cold-start in 15-45s; keep these generous.
   private static readonly HEALTH_TIMEOUT_MS = 45_000;
@@ -87,11 +98,22 @@ export class PrismaSyncEngine {
         return { shouldSync: true, message: 'Local changes detected' };
       }
 
-      // No local changes, check server status
-      const lastSync = await this.prisma.syncLog.findFirst({
-        where: { status: 'success' },
+      // If the latest sync was partial (e.g. preset upload/download failed), retry automatically
+      const latestLog = await this.prisma.syncLog.findFirst({
         orderBy: { createdAt: 'desc' }
       });
+
+      if (latestLog?.status === 'partial') {
+        return { shouldSync: true, message: 'Retrying after partial sync' };
+      }
+
+      // No local changes, check server status
+      const lastSync = latestLog?.status === 'success'
+        ? latestLog
+        : await this.prisma.syncLog.findFirst({
+            where: { status: 'success' },
+            orderBy: { createdAt: 'desc' }
+          });
 
       if (!lastSync) {
         return { shouldSync: true, message: 'No previous sync found' };
@@ -1194,7 +1216,9 @@ export class PrismaSyncEngine {
               }
               logger.info('sync', 'Uploaded local treatment presets to cloud', { count: localTreatmentPresets.length });
             } catch (err) {
-              logger.warn('sync', 'Failed to upload local presets to cloud', { error: String(err) });
+              const msg = err instanceof Error ? err.message : String(err);
+              logger.warn('sync', 'Failed to upload local presets to cloud', { error: msg });
+              syncWarnings.push(`Treatment preset upload failed: ${msg}`);
             }
           } else if (cloudPresets.length > 0) {
             const presetOps: any[] = [];
@@ -1428,7 +1452,7 @@ export class PrismaSyncEngine {
     } finally {
       this.isSyncing = false;
       this.activeSyncPromise = null;
-      if (this.pendingSync) {
+      if (this.pendingSync && !this.isShuttingDown) {
         this.pendingSync = false;
         logger.debug('sync', 'Running queued sync');
         this.performSync().catch((err) => {

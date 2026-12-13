@@ -286,6 +286,7 @@ export const syncData = async (req: Request, res: Response) => {
         const resolvedPatientId =
           invoice.patientCloudId || (invoice.patientId ? patientIdMap.get(invoice.patientId) : undefined);
         if (!resolvedPatientId) {
+          recordFailure('invoices', invoice.invoiceNumber || String(invoice.id ?? 'unknown'), 'Cannot resolve parent patient ID');
           log.warn('sync', 'Cannot resolve patient ID for invoice', { invoiceNumber: invoice.invoiceNumber });
           continue;
         }
@@ -320,6 +321,7 @@ export const syncData = async (req: Request, res: Response) => {
 
       const readyInvoices = resolvedInvoices.filter(({ invoice, resolvedPatientId }) => {
         if (!validPatientIds.has(resolvedPatientId)) {
+          recordFailure('invoices', invoice.invoiceNumber || String(invoice.id ?? 'unknown'), `Parent patient ${resolvedPatientId} not found in cloud DB`);
           log.warn('sync', 'Patient not found for invoice, skipping', {
             patientId: resolvedPatientId,
             invoiceNumber: invoice.invoiceNumber,
@@ -383,6 +385,7 @@ export const syncData = async (req: Request, res: Response) => {
         const resolvedInvoiceId =
           treatment.invoiceCloudId || (treatment.invoiceId ? invoiceIdMap.get(treatment.invoiceId) : undefined);
         if (!resolvedInvoiceId) {
+          recordFailure('treatments', treatment.name || String(treatment.id ?? 'unknown'), 'Cannot resolve parent invoice ID');
           log.warn('sync', 'Cannot resolve invoice ID for treatment', { name: treatment.name });
           continue;
         }
@@ -412,6 +415,7 @@ export const syncData = async (req: Request, res: Response) => {
 
       const readyTreatments = resolvedTreatments.filter(({ treatment, resolvedInvoiceId }) => {
         if (!validInvoiceIds.has(resolvedInvoiceId)) {
+          recordFailure('treatments', treatment.name || String(treatment.id ?? 'unknown'), `Parent invoice ${resolvedInvoiceId} not found in cloud DB`);
           log.warn('sync', 'Parent invoice not found in cloud DB, skipping treatment', {
             treatmentName: treatment.name,
             invoiceCloudId: resolvedInvoiceId,
@@ -470,6 +474,7 @@ export const syncData = async (req: Request, res: Response) => {
         const resolvedTreatmentId =
           session.treatmentCloudId || (session.treatmentId ? treatmentIdMap.get(session.treatmentId) : undefined);
         if (!resolvedTreatmentId) {
+          recordFailure('treatmentSessions', `t=${session.treatmentId}#${session.sessionNumber}`, 'Cannot resolve parent treatment ID');
           log.warn('sync', 'Cannot resolve treatment ID for session', {
             treatmentId: session.treatmentId,
             sessionNumber: session.sessionNumber,
@@ -509,6 +514,7 @@ export const syncData = async (req: Request, res: Response) => {
 
       const readySessions = resolvedSessions.filter(({ session, resolvedTreatmentId }) => {
         if (!validTreatmentIds.has(resolvedTreatmentId)) {
+          recordFailure('treatmentSessions', `t=${session.treatmentId}#${session.sessionNumber}`, `Parent treatment ${resolvedTreatmentId} not found in cloud DB`);
           log.warn('sync', 'Parent treatment not found in cloud DB, skipping session', {
             treatmentCloudId: resolvedTreatmentId,
             sessionNumber: session.sessionNumber,

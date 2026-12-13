@@ -43,6 +43,9 @@ async function handleShutdownWithSync(): Promise<void> {
 
   if (syncEngine) {
     try {
+      // Wait for any active download/preset sync to finish and prevent queued restarts
+      await syncEngine.waitForActiveSync(true);
+
       const summary = await syncEngine.getPendingSummary();
       if (summary.total > 0 && mainWindow && !mainWindow.isDestroyed()) {
         const isConnected = await syncEngine.checkConnectivity();
@@ -52,18 +55,31 @@ async function handleShutdownWithSync(): Promise<void> {
         });
 
         if (isConnected) {
+          let syncSucceeded = false;
           try {
             const result = await syncEngine.performSync(true);
-            logger.info('app', 'Shutdown sync finished', { result: result.message });
+            syncSucceeded = result.success;
+            logger.info('app', 'Shutdown sync finished', { success: result.success, result: result.message });
           } catch (err) {
-            logger.warn('app', 'Shutdown sync encountered error, exiting anyway', {
+            logger.warn('app', 'Shutdown sync encountered error', {
               error: err instanceof Error ? err.message : String(err),
             });
           }
-          isExiting = true;
-          syncEngine.stopAutoSync();
-          await disconnectPrisma();
-          app.exit(0);
+
+          if (syncSucceeded) {
+            isExiting = true;
+            syncEngine.stopAutoSync();
+            await disconnectPrisma();
+            app.exit(0);
+          } else {
+            // Keep ShutdownSyncModal open so user can Retry Connection or Close Anyway
+            const updatedSummary = await syncEngine.getPendingSummary();
+            mainWindow.webContents.send('show-exit-sync-dialog', {
+              isConnected: false,
+              summary: updatedSummary,
+            });
+            isShuttingDown = false;
+          }
         } else {
           // Wait for user decision in ShutdownSyncModal (Retry or Close Anyway)
           isShuttingDown = false;
