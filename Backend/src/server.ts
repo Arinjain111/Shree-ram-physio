@@ -80,7 +80,7 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 // API Routes
-app.use('/api/sync', syncRoutes);
+app.use('/api/sync', requireApiKey, syncRoutes);
 app.use('/api/patients', requireApiKey, patientRoutes);
 app.use('/api/invoices', requireApiKey, invoiceRoutes);
 app.use('/api/sessions', requireApiKey, sessionRoutes);

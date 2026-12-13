@@ -13,9 +13,9 @@ export class PrismaSyncEngine {
   private isSyncing: boolean = false;
   private pendingSync: boolean = false;
 
-  // Azure App Service can cold-start; keep these >5s.
-  private static readonly HEALTH_TIMEOUT_MS = 15_000;
-  private static readonly STATUS_TIMEOUT_MS = 15_000;
+  // Azure App Service Free (F1) can cold-start in 15-45s; keep these generous.
+  private static readonly HEALTH_TIMEOUT_MS = 45_000;
+  private static readonly STATUS_TIMEOUT_MS = 45_000;
 
   constructor(backendUrl: string) {
     this.prisma = getPrismaClient();
@@ -33,9 +33,9 @@ export class PrismaSyncEngine {
   }
 
   /**
-   * Start automatic sync every 10 minutes (default)
+   * Start automatic sync every 60 minutes (default)
    */
-  startAutoSync(intervalMs: number = 10 * 60 * 1000) {
+  startAutoSync(intervalMs: number = 60 * 60 * 1000) {
     if (this.syncInterval) {
       logger.debug('sync', 'Auto-sync already running');
       return;
@@ -62,7 +62,7 @@ export class PrismaSyncEngine {
   /**
    * Reset auto-sync timer (useful after manual sync)
    */
-  resetAutoSyncTimer(intervalMs: number = 5 * 60 * 1000) {
+  resetAutoSyncTimer(intervalMs: number = 60 * 60 * 1000) {
     logger.debug('sync', 'Resetting auto-sync timer');
     this.stopAutoSync();
     this.startAutoSync(intervalMs);
@@ -115,14 +115,18 @@ export class PrismaSyncEngine {
         return { shouldSync: true, message: 'Server updates detected' };
       }
 
-      // If status check fails but didn't throw, assume sync needed to be safe
-      return { shouldSync: true, message: 'Status check inconclusive' };
+      // If status check didn't succeed and there are no local changes, skip rather than forcing a heavy full sync
+      return {
+        shouldSync: false,
+        message: 'Skipped (Status check inconclusive)',
+        lastSyncTime: lastSync.createdAt.toISOString(),
+      };
 
     } catch (error) {
-      logger.warn('sync', 'Status check failed, falling back to safe full sync', {
+      logger.warn('sync', 'Status check failed, skipping sync (no local changes)', {
         error: error instanceof Error ? error.message : String(error),
       });
-      return { shouldSync: true, message: 'Status check failed' };
+      return { shouldSync: false, message: 'Skipped (Status check failed)' };
     }
   }
 

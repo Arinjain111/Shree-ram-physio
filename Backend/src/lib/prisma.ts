@@ -1,32 +1,43 @@
 import { PrismaClient } from '../generated/prisma';
-import { withAccelerate } from '@prisma/extension-accelerate';
 import { PrismaPg } from '@prisma/adapter-pg';
+import { Pool } from 'pg';
 
 /**
- * Creates a Prisma client appropriate for the current DATABASE_URL:
- *
- *  - prisma://  → Prisma Accelerate (production / Supabase)
- *               Uses HTTP transport; no local driver adapter needed.
- *
- *  - postgresql:// → Plain PostgreSQL (local Docker dev)
- *               Uses the pg driver adapter required by Prisma v7.
- *
- * The return type is cast to PrismaClient so that the rest of the codebase
- * sees a stable, consistent type regardless of which branch is taken.
- * The $extends(withAccelerate()) call is transparent at runtime — all Prisma
- * Client methods still work identically; Accelerate just adds caching.
+ * Determines whether the connection string targets a remote PostgreSQL host
+ * (e.g. Supabase Supavisor / direct) rather than local Docker or localhost.
+ */
+function isRemotePostgres(dbUrl: string): boolean {
+  try {
+    const parsed = new URL(dbUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host !== 'localhost' && host !== '127.0.0.1' && host !== 'postgres';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Creates a Prisma client backed by `pg.Pool` and `@prisma/adapter-pg`.
+ * Works with both local Docker PostgreSQL and Supabase (Supavisor pooler or direct).
  */
 function createPrismaClient(): PrismaClient {
   const dbUrl = process.env['DATABASE_URL'] ?? '';
 
   if (dbUrl.startsWith('prisma://')) {
-    // Production: Prisma Accelerate proxy (HTTP-based, no pg adapter needed)
-    return new PrismaClient({ accelerateUrl: dbUrl })
-      .$extends(withAccelerate()) as unknown as PrismaClient;
+    throw new Error(
+      'Invalid DATABASE_URL: prisma:// (Prisma Accelerate) is retired and no longer supported. Use a postgresql:// connection string (e.g. Supabase Supavisor pooler).'
+    );
   }
 
-  // Local Docker / direct PostgreSQL: Prisma v7 requires a driver adapter.
-  const adapter = new PrismaPg({ connectionString: dbUrl });
+  const pool = new Pool({
+    connectionString: dbUrl,
+    max: Number(process.env['DB_POOL_MAX'] || 5),
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+    ...(isRemotePostgres(dbUrl) ? { ssl: { rejectUnauthorized: false } } : {}),
+  });
+
+  const adapter = new PrismaPg(pool);
   return new PrismaClient({ adapter });
 }
 

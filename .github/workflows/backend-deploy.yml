@@ -14,7 +14,6 @@ env:
   RESOURCE_GROUP: Shree-Ram-Physio
   WEBAPP_NAME: shree-ram-physio-backend
   DOCKER_IMAGE: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/shree-ram-physio
-  SQL_SERVER: shree-ram-physio-server
 
 jobs:
   build-and-deploy:
@@ -26,6 +25,47 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        shell: bash
+        run: |
+          missing=0
+          for var in DATABASE_URL DIRECT_URL API_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Required secret $var is not set."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          API_KEY: ${{ secrets.API_KEY }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: Backend/package-lock.json
+
+      - name: Install dependencies for migrations
+        working-directory: Backend
+        run: npm ci
+
+      - name: Apply Prisma schema (migrations or push) before container rollout
+        working-directory: Backend
+        run: |
+          if [ -d "prisma/migrations" ] && [ "$(ls -A prisma/migrations)" ]; then
+            echo "Migrations found; running prisma migrate deploy"
+            npx prisma migrate deploy
+          else
+            echo "No migrations found; running prisma db push"
+            npx prisma db push
+          fi
+        env:
+          DATABASE_URL: ${{ secrets.DIRECT_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
 
       - name: Docker Hub login
         uses: docker/login-action@v3
@@ -67,7 +107,7 @@ jobs:
               WEBSITES_PORT=3000 \
               NODE_ENV=production \
               DATABASE_URL="${{ secrets.DATABASE_URL }}" \
-              API_KEY="${{ secrets.API_KEY || 'not-set' }}" \
+              API_KEY="${{ secrets.API_KEY }}" \
               ALLOWED_ORIGINS="${{ secrets.ALLOWED_ORIGINS || '' }}" \
               DOCKER_REGISTRY_SERVER_URL=https://index.docker.io/v1/ \
               DOCKER_REGISTRY_SERVER_USERNAME=${{ secrets.DOCKERHUB_USERNAME }} \
@@ -94,10 +134,10 @@ jobs:
         run: |
           echo "Inspecting web app state in Azure..."
           az webapp show --resource-group $RESOURCE_GROUP --name $WEBAPP_NAME --query "{state:state,usageState:usageState,enabled:enabled,sku:sku}"
-          
+
           echo "Probing backend health endpoint at https://$WEBAPP_NAME.azurewebsites.net/health ..."
           HEALTH_URL="https://$WEBAPP_NAME.azurewebsites.net/health"
-          for i in $(seq 1 18); do
+          for i in $(seq 1 24); do
             HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$HEALTH_URL" || echo "000")
             echo "Health probe attempt $i: HTTP $HTTP_CODE"
             if [ "$HTTP_CODE" = "200" ]; then
@@ -106,35 +146,5 @@ jobs:
             fi
             sleep 5
           done
-          echo "::warning::Health check did not return HTTP 200 within 90 seconds. Current status: $HTTP_CODE"
-
-      - name: Install dependencies for migrations
-        run: |
-          cd Backend
-          npm ci
-
-      - name: Pre-migrate clinical presets (diagnosis_presets/exercise_presets → clinical_presets)
-        run: |
-          cd Backend
-          if [ -f "scripts/migrate-clinical-presets.sql" ]; then
-            echo "Running clinical presets migration..."
-            psql "${{ secrets.DIRECT_URL }}" -f scripts/migrate-clinical-presets.sql || echo "Migration script failed (may already be applied)"
-          else
-            echo "No migration script found, skipping"
-          fi
-
-      - name: Apply Prisma schema (migrations or push)
-        run: |
-          cd Backend
-          echo "DATABASE_URL is configured"
-          
-          if [ -d "prisma/migrations" ] && [ "$(ls -A prisma/migrations)" ]; then
-            echo "Migrations found; running prisma migrate deploy"
-            npx prisma migrate deploy
-          else
-            echo "No migrations found; running prisma db push to sync schema"
-            npx prisma db push --accept-data-loss
-          fi
-        env:
-          DATABASE_URL: ${{ secrets.DIRECT_URL }}
-          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          echo "::error::Health check did not return HTTP 200 within 120 seconds. Current status: $HTTP_CODE"
+          exit 1

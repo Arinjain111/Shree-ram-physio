@@ -13,21 +13,21 @@ export const getAllPresets = async (req: Request, res: Response) => {
   const category = parseCategory(req.query.category);
   const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
   const pageSize = req.query.pageSize ? parseInt(req.query.pageSize as string, 10) : undefined;
+  const hasPagination = page !== undefined && pageSize !== undefined && !Number.isNaN(page) && !Number.isNaN(pageSize);
 
-  const presets = await prisma.clinicalPreset.findMany({
-    where: { category },
-    orderBy: { frequency: 'desc' },
-    ...(page !== undefined && pageSize !== undefined
-      ? { skip: (page - 1) * pageSize, take: pageSize }
-      : {}),
-  });
-
-  const total = await prisma.clinicalPreset.count({ where: { category } });
+  const [presets, total] = await Promise.all([
+    prisma.clinicalPreset.findMany({
+      where: { category },
+      orderBy: { frequency: 'desc' },
+      ...(hasPagination ? { skip: (page - 1) * pageSize, take: pageSize } : {}),
+    }),
+    prisma.clinicalPreset.count({ where: { category } }),
+  ]);
 
   res.json({
     success: true,
     presets,
-    pagination: page !== undefined && pageSize !== undefined
+    pagination: hasPagination
       ? { page, pageSize, total, totalPages: Math.ceil(total / pageSize) }
       : undefined,
   });
@@ -52,37 +52,70 @@ export const syncPresets = async (req: Request, res: Response) => {
   }
 
   const results = { created: 0, updated: 0, failed: 0 };
+  if (presets.length === 0) {
+    return res.json({ success: true, results });
+  }
 
-  for (const preset of presets) {
-    try {
-      const category = parseCategory(preset.category);
-      const existing = await prisma.clinicalPreset.findFirst({
-        where: { name: preset.name, category },
-      });
+  // Prefetch existing presets in a single query to classify created vs updated
+  const normalized = presets.map((p) => ({
+    raw: p,
+    name: typeof p?.name === 'string' ? p.name : '',
+    category: parseCategory(p?.category),
+    frequency: p?.frequency,
+  }));
 
-      if (existing) {
-        await prisma.clinicalPreset.update({
-          where: { id: existing.id },
-          data: { frequency: preset.frequency ?? existing.frequency },
-        });
-        results.updated++;
-      } else {
-        await prisma.clinicalPreset.create({
-          data: {
-            name: preset.name,
-            category,
-            frequency: preset.frequency ?? 0,
+  const existingRows = await prisma.clinicalPreset.findMany({
+    where: {
+      OR: normalized
+        .filter((p) => p.name.length > 0)
+        .map((p) => ({ name: p.name, category: p.category })),
+    },
+    select: { name: true, category: true, frequency: true },
+  });
+
+  const existingMap = new Map(existingRows.map((r) => [`${r.category}:${r.name}`, r]));
+
+  const CONCURRENCY = 10;
+  for (let i = 0; i < normalized.length; i += CONCURRENCY) {
+    const chunk = normalized.slice(i, i + CONCURRENCY);
+    const settled = await Promise.allSettled(
+      chunk.map(async (item) => {
+        if (!item.name) {
+          throw new Error('Preset name is required');
+        }
+        const key = `${item.category}:${item.name}`;
+        const existing = existingMap.get(key);
+
+        await prisma.clinicalPreset.upsert({
+          where: { name_category: { name: item.name, category: item.category } },
+          update: { frequency: item.frequency ?? existing?.frequency ?? 0 },
+          create: {
+            name: item.name,
+            category: item.category,
+            frequency: item.frequency ?? 0,
           },
         });
-        results.created++;
+
+        return existing ? 'updated' : 'created';
+      })
+    );
+
+    for (let j = 0; j < settled.length; j++) {
+      const outcome = settled[j]!;
+      if (outcome.status === 'fulfilled') {
+        if (outcome.value === 'updated') results.updated++;
+        else results.created++;
+      } else {
+        logger.error('clinical', 'Error syncing clinical preset', {
+          preset: chunk[j]?.raw?.name,
+          error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+        });
+        results.failed++;
       }
-    } catch (error) {
-      logger.error('clinical', 'Error syncing clinical preset', { preset: preset?.name, error: error instanceof Error ? error.message : String(error) });
-      results.failed++;
     }
   }
 
-  res.json({ success: true, results });
+  return res.json({ success: true, results });
 };
 
 export const incrementFrequency = async (req: Request, res: Response) => {
@@ -94,20 +127,11 @@ export const incrementFrequency = async (req: Request, res: Response) => {
 
   const cat = parseCategory(category);
 
-  const existing = await prisma.clinicalPreset.findFirst({
-    where: { name, category: cat },
+  await prisma.clinicalPreset.upsert({
+    where: { name_category: { name, category: cat } },
+    update: { frequency: { increment: 1 } },
+    create: { name, category: cat, frequency: 1 },
   });
-
-  if (existing) {
-    await prisma.clinicalPreset.update({
-      where: { id: existing.id },
-      data: { frequency: { increment: 1 } },
-    });
-  } else {
-    await prisma.clinicalPreset.create({
-      data: { name, category: cat, frequency: 1 },
-    });
-  }
 
   res.json({ success: true });
 };

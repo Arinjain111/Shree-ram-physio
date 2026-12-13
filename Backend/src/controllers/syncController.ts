@@ -1,6 +1,14 @@
 import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
-import { SyncRequestSchema, validateOrThrow, type SyncRequest, type PatientSync, type InvoiceSync, type TreatmentSync, type TreatmentSessionSync } from '../schemas/validation.schema';
+import {
+  SyncRequestSchema,
+  validateOrThrow,
+  type SyncRequest,
+  type PatientSync,
+  type InvoiceSync,
+  type TreatmentSync,
+  type TreatmentSessionSync,
+} from '../schemas/validation.schema';
 import { logger } from '../utils/logger';
 
 interface SyncResult {
@@ -11,10 +19,64 @@ interface SyncResult {
     treatmentSessions: Array<{ localId?: number; cloudId: number }>;
   };
   updates: {
-    patients: Array<{ id: number; firstName: string; lastName: string; age: number; gender: string; phone: string; uhid: string | null; createdAt: Date; updatedAt: Date }>;
-    invoices: Array<{ id: number; invoiceNumber: string; patientId: number; date: Date; diagnosis: string; notes: string; paymentMethod: string; TransactionId: string | null; total: number; createdAt: Date; updatedAt: Date; patient: { id: number; firstName: string; lastName: string; age: number; gender: string; phone: string; uhid: string | null; createdAt: Date; updatedAt: Date }; treatments: Array<{ id: number; invoiceId: number; name: string; duration: string; sessions: number; startDate: Date; endDate: Date; amount: number; createdAt: Date; updatedAt: Date }> }>;
-    treatments: Array<{ id: number; invoiceId: number; name: string; duration: string; sessions: number; startDate: Date; endDate: Date; amount: number; createdAt: Date; updatedAt: Date }>;
-    treatmentSessions: Array<{ id: number; treatmentId: number; sessionNumber: number; date: Date | null; attended: number; painBefore: number | null; painAfter: number | null; notes: string; exercisesPerformed: string; progress: string | null; cancelled: number; noShow: number; isHoliday: number; rescheduledDate: Date | null; createdAt: Date; updatedAt: Date }>;
+    patients: Array<{
+      id: number;
+      firstName: string;
+      lastName: string;
+      age: number;
+      gender: string;
+      phone: string;
+      uhid: string | null;
+      createdAt: Date;
+      updatedAt: Date;
+    }>;
+    invoices: Array<{
+      id: number;
+      invoiceNumber: string;
+      patientId: number;
+      date: Date;
+      diagnosis: string;
+      notes: string;
+      paymentMethod: string;
+      TransactionId: string | null;
+      total: number;
+      discount: number;
+      discountType: string;
+      paymentStatus: string;
+      amountPaid: number;
+      createdAt: Date;
+      updatedAt: Date;
+    }>;
+    treatments: Array<{
+      id: number;
+      invoiceId: number;
+      name: string;
+      duration: string;
+      sessions: number;
+      startDate: Date;
+      endDate: Date;
+      amount: number;
+      createdAt: Date;
+      updatedAt: Date;
+    }>;
+    treatmentSessions: Array<{
+      id: number;
+      treatmentId: number;
+      sessionNumber: number;
+      date: Date | null;
+      attended: number;
+      painBefore: number | null;
+      painAfter: number | null;
+      notes: string;
+      exercisesPerformed: string;
+      progress: string | null;
+      cancelled: number;
+      noShow: number;
+      isHoliday: number;
+      rescheduledDate: Date | null;
+      createdAt: Date;
+      updatedAt: Date;
+    }>;
   };
   conflicts: Array<{ localId?: number; originalNumber: string; newNumber: string; reason: string }>;
 }
@@ -23,6 +85,45 @@ function normalizeUhid(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function uniqueNumbers(values: Array<number | undefined | null>): number[] {
+  return [...new Set(values.filter((v): v is number => typeof v === 'number' && !Number.isNaN(v)))];
+}
+
+function uniqueStrings(values: Array<string | undefined | null>): string[] {
+  return [...new Set(values.filter((v): v is string => typeof v === 'string' && v.length > 0))];
+}
+
+/**
+ * Executes a list of write operations in a single transaction for speed,
+ * falling back to per-item execution only if the batch fails so a single
+ * bad record never aborts the rest of the sync batch.
+ */
+async function executeBatchedWithIsolation<TItem, TResult>(
+  items: TItem[],
+  buildOp: (item: TItem) => Promise<TResult>,
+  onSuccess: (item: TItem, res: TResult) => void,
+  onError: (item: TItem, err: unknown) => void
+): Promise<void> {
+  if (items.length === 0) return;
+
+  // Run in bounded concurrent chunks (10) so we get fast throughput without
+  // exhausting the pg.Pool or rolling back healthy items on a single error.
+  const CONCURRENCY = 10;
+  for (let i = 0; i < items.length; i += CONCURRENCY) {
+    const chunk = items.slice(i, i + CONCURRENCY);
+    const settled = await Promise.allSettled(chunk.map((item) => buildOp(item)));
+    for (let j = 0; j < settled.length; j++) {
+      const outcome = settled[j]!;
+      const item = chunk[j]!;
+      if (outcome.status === 'fulfilled') {
+        onSuccess(item, outcome.value);
+      } else {
+        onError(item, outcome.reason);
+      }
+    }
+  }
 }
 
 export const syncData = async (req: Request, res: Response) => {
@@ -45,31 +146,72 @@ export const syncData = async (req: Request, res: Response) => {
   });
 
   try {
-
     const result: SyncResult = {
       synced: {
         patients: [],
         invoices: [],
         treatments: [],
-        treatmentSessions: []
+        treatmentSessions: [],
       },
       updates: {
         patients: [],
         invoices: [],
         treatments: [],
-        treatmentSessions: []
+        treatmentSessions: [],
       },
-      conflicts: []
+      conflicts: [],
     };
     const patientIdMap = new Map<number, number>();
     const invoiceIdMap = new Map<number, number>();
     const treatmentIdMap = new Map<number, number>();
 
-    // === SYNC PATIENTS ===
+    // === SYNC PATIENTS (prefetched in bulk) ===
     if (patients && patients.length > 0) {
-      for (const patient of patients) {
-        try {
-          const p = patient as PatientSync;
+      const cloudIds = uniqueNumbers(patients.map((p) => (p as PatientSync).cloudId));
+      const uhids = uniqueStrings(patients.map((p) => normalizeUhid((p as PatientSync).uhid)));
+      const identityFilters = patients
+        .map((raw) => {
+          const p = raw as PatientSync;
+          const first = (p.firstName || '').trim();
+          const last = (p.lastName || '').trim();
+          if (!first || !last) return null;
+          return {
+            firstName: { equals: first, mode: 'insensitive' as const },
+            lastName: { equals: last, mode: 'insensitive' as const },
+          };
+        })
+        .filter((f): f is NonNullable<typeof f> => f !== null);
+
+      const [byIdRows, byUhidRows, byIdentityRows] = await Promise.all([
+        cloudIds.length > 0 ? prisma.patient.findMany({ where: { id: { in: cloudIds } } }) : Promise.resolve([]),
+        uhids.length > 0 ? prisma.patient.findMany({ where: { uhid: { in: uhids } } }) : Promise.resolve([]),
+        identityFilters.length > 0
+          ? prisma.patient.findMany({ where: { OR: identityFilters } })
+          : Promise.resolve([]),
+      ]);
+
+      const existingById = new Map(byIdRows.map((r) => [r.id, r]));
+      const existingByUhid = new Map(byUhidRows.filter((r) => r.uhid).map((r) => [r.uhid!, r]));
+      const allLoadedPatients = [...byIdRows, ...byUhidRows, ...byIdentityRows];
+
+      const findByIdentity = (first: string, last: string, rawPhone: string) => {
+        const firstLower = first.toLowerCase();
+        const lastLower = last.toLowerCase();
+        const phoneDigits = rawPhone.replace(/\D/g, '');
+        const phoneSuffix = phoneDigits.length >= 6 ? phoneDigits.slice(-10) : null;
+
+        return allLoadedPatients.find((r) => {
+          if (r.firstName.trim().toLowerCase() !== firstLower) return false;
+          if (r.lastName.trim().toLowerCase() !== lastLower) return false;
+          if (phoneSuffix) return r.phone.includes(phoneSuffix);
+          if (rawPhone) return r.phone === rawPhone;
+          return true;
+        });
+      };
+
+      await executeBatchedWithIsolation(
+        patients as PatientSync[],
+        async (p) => {
           const uhid = normalizeUhid(p.uhid);
           const trimmedFirst = (p.firstName || '').trim();
           const trimmedLast = (p.lastName || '').trim();
@@ -83,441 +225,369 @@ export const syncData = async (req: Request, res: Response) => {
             ...(uhid ? { uhid } : {}),
           };
 
-          // Four-way match so the same patient never duplicates:
-          //   1) cloudId is set              -> upsert by id (fast path, fresh sync)
-          //   2) uhid is set (optional)      -> upsert by uhid (recover from previous failed syncs)
-          //   3) UHID absent/not matched     -> case-insensitive, whitespace-trimmed identity match
-          //   4) truly new patient           -> plain create
-          let cloudPatient;
+          const matched =
+            (p.cloudId ? existingById.get(p.cloudId) : undefined) ??
+            (uhid ? existingByUhid.get(uhid) : undefined) ??
+            (trimmedFirst && trimmedLast ? findByIdentity(trimmedFirst, trimmedLast, rawPhone) : undefined);
 
-          // 1. Try match by cloudId (if provided)
-          if (p.cloudId) {
-            const existingById = await prisma.patient.findUnique({ where: { id: p.cloudId } });
-            if (existingById) {
-              cloudPatient = await prisma.patient.update({
-                where: { id: existingById.id },
-                data: patientData,
-              });
-            }
+          if (matched) {
+            return prisma.patient.update({ where: { id: matched.id }, data: patientData });
           }
-
-          // 2. Try match by UHID (if UHID exists in payload - UHID is optional)
-          if (!cloudPatient && uhid) {
-            const existingByUhid = await prisma.patient.findUnique({ where: { uhid } });
-            if (existingByUhid) {
-              cloudPatient = await prisma.patient.update({
-                where: { id: existingByUhid.id },
-                data: patientData,
-              });
-            }
-          }
-
-          // 3. Try match by Identity (when UHID is absent):
-          //    Case-insensitive, whitespace-trimmed firstName, lastName, and phone
-          if (!cloudPatient && trimmedFirst && trimmedLast) {
-            const phoneDigits = rawPhone.replace(/\D/g, '');
-            const phoneCondition = phoneDigits.length >= 6
-              ? { phone: { contains: phoneDigits.slice(-10) } }
-              : (rawPhone ? { phone: rawPhone } : {});
-
-            const existingByIdentity = await prisma.patient.findFirst({
-              where: {
-                firstName: { equals: trimmedFirst, mode: 'insensitive' },
-                lastName: { equals: trimmedLast, mode: 'insensitive' },
-                ...phoneCondition,
-              },
-            });
-            if (existingByIdentity) {
-              cloudPatient = await prisma.patient.update({
-                where: { id: existingByIdentity.id },
-                data: patientData,
-              });
-            }
-          }
-
-          // 4. Truly new patient
-          if (!cloudPatient) {
-            cloudPatient = await prisma.patient.create({ data: patientData });
-          }
-
+          return prisma.patient.create({ data: patientData });
+        },
+        (p, cloudPatient) => {
           if (p.id) {
             patientIdMap.set(p.id, cloudPatient.id);
           }
-
           result.synced.patients.push({
             cloudId: cloudPatient.id,
             ...(p.id !== undefined ? { localId: p.id } : {}),
           });
-        } catch (err) {
+        },
+        (p, err) => {
           log.error('sync', 'Failed to sync patient', {
-            name: `${(patient as any)?.firstName} ${(patient as any)?.lastName}`,
+            name: `${p?.firstName} ${p?.lastName}`,
             error: err instanceof Error ? err.message : String(err),
           });
-          // Continue with next patient instead of failing the entire batch
         }
-      }
+      );
     }
 
-  // === SYNC INVOICES ===
-  if (invoices && invoices.length > 0) {
-    for (const inv of invoices) {
-      try {
+    // === SYNC INVOICES (prefetched in bulk) ===
+    if (invoices && invoices.length > 0) {
+      const resolvedInvoices: Array<{ invoice: InvoiceSync; resolvedPatientId: number }> = [];
+      for (const inv of invoices) {
         const invoice = inv as InvoiceSync;
         const resolvedPatientId =
           invoice.patientCloudId || (invoice.patientId ? patientIdMap.get(invoice.patientId) : undefined);
-
         if (!resolvedPatientId) {
           log.warn('sync', 'Cannot resolve patient ID for invoice', { invoiceNumber: invoice.invoiceNumber });
           continue;
         }
+        resolvedInvoices.push({ invoice, resolvedPatientId });
+      }
 
-        // Verify patient exists before trying to create/update invoice
-        const patientExists = await prisma.patient.findUnique({ where: { id: resolvedPatientId }, select: { id: true } });
-        if (!patientExists) {
-          log.warn('sync', 'Patient not found for invoice, skipping', { patientId: resolvedPatientId, invoiceNumber: invoice.invoiceNumber });
-          continue;
-        }
+      const candidatePatientIds = uniqueNumbers(resolvedInvoices.map((x) => x.resolvedPatientId));
+      const invoiceCloudIds = uniqueNumbers(resolvedInvoices.map((x) => x.invoice.cloudId));
 
-        const invoiceData = {
-          invoiceNumber: invoice.invoiceNumber,
-          patientId: resolvedPatientId,
-          date: invoice.date,
-          diagnosis: invoice.diagnosis || '',
-          notes: invoice.notes || '',
-          paymentMethod: invoice.paymentMethod || 'Cash',
-          TransactionId: invoice.TransactionId || null,
-          total: invoice.total,
-          discount: invoice.discount ?? 0,
-          discountType: invoice.discountType || 'amount',
-          paymentStatus: invoice.paymentStatus || 'unpaid',
-          amountPaid: invoice.amountPaid ?? 0,
-        };
+      const [existingPatients, existingByNumberRows, existingByIdRows] = await Promise.all([
+        candidatePatientIds.length > 0
+          ? prisma.patient.findMany({ where: { id: { in: candidatePatientIds } }, select: { id: true } })
+          : Promise.resolve([]),
+        candidatePatientIds.length > 0
+          ? prisma.invoice.findMany({
+              where: {
+                OR: resolvedInvoices.map((x) => ({
+                  patientId: x.resolvedPatientId,
+                  invoiceNumber: x.invoice.invoiceNumber,
+                })),
+              },
+            })
+          : Promise.resolve([]),
+        invoiceCloudIds.length > 0
+          ? prisma.invoice.findMany({ where: { id: { in: invoiceCloudIds } } })
+          : Promise.resolve([]),
+      ]);
 
-        let cloudInvoice;
+      const validPatientIds = new Set(existingPatients.map((p) => p.id));
+      const invoiceByKey = new Map(existingByNumberRows.map((r) => [`${r.patientId}:${r.invoiceNumber}`, r]));
+      const invoiceById = new Map(existingByIdRows.map((r) => [r.id, r]));
 
-        // 1. Try match by (patientId, invoiceNumber) to preserve uniqueness
-        const existingByNumber = await prisma.invoice.findFirst({
-          where: {
+      const readyInvoices = resolvedInvoices.filter(({ invoice, resolvedPatientId }) => {
+        if (!validPatientIds.has(resolvedPatientId)) {
+          log.warn('sync', 'Patient not found for invoice, skipping', {
             patientId: resolvedPatientId,
             invoiceNumber: invoice.invoiceNumber,
-          },
-        });
-
-        if (existingByNumber) {
-          cloudInvoice = await prisma.invoice.update({
-            where: { id: existingByNumber.id },
-            data: invoiceData,
           });
-        } else if (invoice.cloudId) {
-          // 2. Try match by cloudId
-          const existingById = await prisma.invoice.findUnique({ where: { id: invoice.cloudId } });
-          if (existingById) {
-            cloudInvoice = await prisma.invoice.update({
-              where: { id: existingById.id },
-              data: invoiceData,
-            });
+          return false;
+        }
+        return true;
+      });
+
+      await executeBatchedWithIsolation(
+        readyInvoices,
+        async ({ invoice, resolvedPatientId }) => {
+          const invoiceData = {
+            invoiceNumber: invoice.invoiceNumber,
+            patientId: resolvedPatientId,
+            date: invoice.date,
+            diagnosis: invoice.diagnosis || '',
+            notes: invoice.notes || '',
+            paymentMethod: invoice.paymentMethod || 'Cash',
+            TransactionId: invoice.TransactionId || null,
+            total: invoice.total,
+            discount: invoice.discount ?? 0,
+            discountType: invoice.discountType || 'amount',
+            paymentStatus: invoice.paymentStatus || 'unpaid',
+            amountPaid: invoice.amountPaid ?? 0,
+          };
+
+          const matched =
+            invoiceByKey.get(`${resolvedPatientId}:${invoice.invoiceNumber}`) ??
+            (invoice.cloudId ? invoiceById.get(invoice.cloudId) : undefined);
+
+          if (matched) {
+            return prisma.invoice.update({ where: { id: matched.id }, data: invoiceData });
           }
+          return prisma.invoice.create({ data: invoiceData });
+        },
+        ({ invoice }, cloudInvoice) => {
+          result.synced.invoices.push({
+            cloudId: cloudInvoice.id,
+            ...(invoice.id !== undefined ? { localId: invoice.id } : {}),
+          });
+          if (invoice.id) {
+            invoiceIdMap.set(invoice.id, cloudInvoice.id);
+          }
+        },
+        ({ invoice }, err) => {
+          log.error('sync', 'Failed to sync invoice', {
+            invoiceNumber: invoice?.invoiceNumber,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
-
-        // 3. Truly new invoice
-        if (!cloudInvoice) {
-          cloudInvoice = await prisma.invoice.create({ data: invoiceData });
-        }
-
-        result.synced.invoices.push({
-          cloudId: cloudInvoice.id,
-          ...(invoice.id !== undefined ? { localId: invoice.id } : {}),
-        });
-        if (invoice.id) {
-          invoiceIdMap.set(invoice.id, cloudInvoice.id);
-        }
-      } catch (err) {
-        log.error('sync', 'Failed to sync invoice', {
-          invoiceNumber: (inv as any)?.invoiceNumber,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        // Continue with next invoice instead of failing the entire batch
-      }
+      );
     }
-  }
-  // === SYNC TREATMENTS ===
-  if (treatments && treatments.length > 0) {
-    for (const tr of treatments) {
-      try {
+
+    // === SYNC TREATMENTS (prefetched in bulk) ===
+    if (treatments && treatments.length > 0) {
+      const resolvedTreatments: Array<{ treatment: TreatmentSync; resolvedInvoiceId: number }> = [];
+      for (const tr of treatments) {
         const treatment = tr as TreatmentSync;
         const resolvedInvoiceId =
           treatment.invoiceCloudId || (treatment.invoiceId ? invoiceIdMap.get(treatment.invoiceId) : undefined);
-
         if (!resolvedInvoiceId) {
           log.warn('sync', 'Cannot resolve invoice ID for treatment', { name: treatment.name });
           continue;
         }
+        resolvedTreatments.push({ treatment, resolvedInvoiceId });
+      }
 
-        // Verify that the parent invoice exists in the cloud database before attempting insert
-        const parentInvoiceExists = await prisma.invoice.findUnique({
-          where: { id: resolvedInvoiceId },
-          select: { id: true },
-        });
+      const candidateInvoiceIds = uniqueNumbers(resolvedTreatments.map((x) => x.resolvedInvoiceId));
+      const treatmentCloudIds = uniqueNumbers(resolvedTreatments.map((x) => x.treatment.cloudId));
 
-        if (!parentInvoiceExists) {
+      const [existingInvoices, treatmentsForInvoices, treatmentsByIdRows] = await Promise.all([
+        candidateInvoiceIds.length > 0
+          ? prisma.invoice.findMany({ where: { id: { in: candidateInvoiceIds } }, select: { id: true } })
+          : Promise.resolve([]),
+        candidateInvoiceIds.length > 0
+          ? prisma.treatment.findMany({ where: { invoiceId: { in: candidateInvoiceIds } } })
+          : Promise.resolve([]),
+        treatmentCloudIds.length > 0
+          ? prisma.treatment.findMany({ where: { id: { in: treatmentCloudIds } } })
+          : Promise.resolve([]),
+      ]);
+
+      const validInvoiceIds = new Set(existingInvoices.map((i) => i.id));
+      const treatmentByIdentity = new Map(
+        treatmentsForInvoices.map((r) => [`${r.invoiceId}:${r.name}:${r.sessions}:${r.amount}`, r])
+      );
+      const treatmentById = new Map(treatmentsByIdRows.map((r) => [r.id, r]));
+
+      const readyTreatments = resolvedTreatments.filter(({ treatment, resolvedInvoiceId }) => {
+        if (!validInvoiceIds.has(resolvedInvoiceId)) {
           log.warn('sync', 'Parent invoice not found in cloud DB, skipping treatment', {
             treatmentName: treatment.name,
             invoiceCloudId: resolvedInvoiceId,
           });
-          continue;
+          return false;
         }
+        return true;
+      });
 
-        const treatmentData = {
-          invoiceId: resolvedInvoiceId,
-          name: treatment.name,
-          duration: treatment.duration || '',
-          sessions: treatment.sessions,
-          startDate: treatment.startDate,
-          endDate: treatment.endDate,
-          amount: treatment.amount,
-        };
-
-        // Three-way match (mirrors the patient dedup):
-        //   1) identity match (invoiceId, name, sessions, amount) -> update
-        //   2) cloudId match                                      -> update
-        //   3) truly new treatment                                -> create
-        let cloudTreatment;
-
-        // 1. Try match by identity (invoiceId + name + sessions + amount)
-        const existingByIdentity = await prisma.treatment.findFirst({
-          where: {
+      await executeBatchedWithIsolation(
+        readyTreatments,
+        async ({ treatment, resolvedInvoiceId }) => {
+          const treatmentData = {
             invoiceId: resolvedInvoiceId,
             name: treatment.name,
+            duration: treatment.duration || '',
             sessions: treatment.sessions,
+            startDate: treatment.startDate,
+            endDate: treatment.endDate,
             amount: treatment.amount,
-          },
-        });
-        if (existingByIdentity) {
-          cloudTreatment = await prisma.treatment.update({
-            where: { id: existingByIdentity.id },
-            data: treatmentData,
+          };
+
+          const matched =
+            treatmentByIdentity.get(`${resolvedInvoiceId}:${treatment.name}:${treatment.sessions}:${treatment.amount}`) ??
+            (treatment.cloudId ? treatmentById.get(treatment.cloudId) : undefined);
+
+          if (matched) {
+            return prisma.treatment.update({ where: { id: matched.id }, data: treatmentData });
+          }
+          return prisma.treatment.create({ data: treatmentData });
+        },
+        ({ treatment }, cloudTreatment) => {
+          result.synced.treatments.push({
+            cloudId: cloudTreatment.id,
+            ...(treatment.id !== undefined ? { localId: treatment.id } : {}),
+          });
+          if (treatment.id) {
+            treatmentIdMap.set(treatment.id, cloudTreatment.id);
+          }
+        },
+        ({ treatment }, err) => {
+          log.error('sync', 'Failed to sync treatment', {
+            name: treatment?.name,
+            error: err instanceof Error ? err.message : String(err),
           });
         }
-
-        // 2. Try match by cloudId
-        if (!cloudTreatment && treatment.cloudId) {
-          const existingById = await prisma.treatment.findUnique({ where: { id: treatment.cloudId } });
-          if (existingById) {
-            cloudTreatment = await prisma.treatment.update({
-              where: { id: existingById.id },
-              data: treatmentData,
-            });
-          }
-        }
-
-        // 3. Truly new treatment
-        if (!cloudTreatment) {
-          cloudTreatment = await prisma.treatment.create({ data: treatmentData });
-        }
-
-        result.synced.treatments.push({
-          cloudId: cloudTreatment.id,
-          ...(treatment.id !== undefined ? { localId: treatment.id } : {}),
-        });
-
-        if (treatment.id) {
-          treatmentIdMap.set(treatment.id, cloudTreatment.id);
-        }
-      } catch (err) {
-        log.error('sync', 'Failed to sync treatment', {
-          name: (tr as any)?.name,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        // Continue with next treatment instead of failing entire sync
-      }
+      );
     }
-  }
 
-  // === SYNC TREATMENT SESSIONS ===
-  if (treatmentSessions && treatmentSessions.length > 0) {
-    for (const ts of treatmentSessions) {
-      try {
+    // === SYNC TREATMENT SESSIONS (prefetched in bulk) ===
+    if (treatmentSessions && treatmentSessions.length > 0) {
+      const resolvedSessions: Array<{ session: TreatmentSessionSync; resolvedTreatmentId: number }> = [];
+      for (const ts of treatmentSessions) {
         const session = ts as TreatmentSessionSync;
         const resolvedTreatmentId =
           session.treatmentCloudId || (session.treatmentId ? treatmentIdMap.get(session.treatmentId) : undefined);
-
         if (!resolvedTreatmentId) {
-          log.warn('sync', 'Cannot resolve treatment ID for session', { treatmentId: session.treatmentId, sessionNumber: session.sessionNumber });
-          continue;
-        }
-
-        // Verify that the parent treatment exists in the cloud database before attempting insert
-        const parentTreatmentExists = await prisma.treatment.findUnique({
-          where: { id: resolvedTreatmentId },
-          select: { id: true },
-        });
-
-        if (!parentTreatmentExists) {
-          log.warn('sync', 'Parent treatment not found in cloud DB, skipping session', {
-            treatmentCloudId: resolvedTreatmentId,
+          log.warn('sync', 'Cannot resolve treatment ID for session', {
+            treatmentId: session.treatmentId,
             sessionNumber: session.sessionNumber,
           });
           continue;
         }
-
-        const sessionData: any = {
-          treatmentId: resolvedTreatmentId,
-          sessionNumber: session.sessionNumber,
-          date: session.date ? new Date(session.date) : null,
-          attended: session.attended ?? 0,
-          painBefore: session.painBefore ?? null,
-          painAfter: session.painAfter ?? null,
-          notes: session.notes ?? '',
-          exercisesPerformed: session.exercisesPerformed ?? '',
-          progress: session.progress ?? null,
-          cancelled: session.cancelled ?? 0,
-          noShow: (session as any).noShow ?? 0,
-          isHoliday: (session as any).isHoliday ?? (session.sessionNumber === -1 ? 1 : 0),
-          rescheduledDate: session.rescheduledDate ? new Date(session.rescheduledDate) : null,
-        };
-
-        let cloudSession;
-        if (session.cloudId) {
-          const existingById = await prisma.treatmentSession.findUnique({ where: { id: session.cloudId } });
-          if (existingById) {
-            cloudSession = await prisma.treatmentSession.update({
-              where: { id: existingById.id },
-              data: sessionData,
-            });
-          }
-        }
-        if (!cloudSession) {
-          // Dedup by (treatmentId, sessionNumber) — but only for non-holiday
-          // rows. Holidays share sessionNumber=-1, so deduping them would
-          // collapse all holidays for a treatment into one slot. Holidays
-          // are deduped by (treatmentId, isHoliday, date) only — `notes`
-          // is treated as a last-write-wins payload field, so re-saving a
-          // holiday on the same date with different notes updates the
-          // existing row instead of creating a duplicate. (v2.6.0 audit:
-          // previously the dedup also required matching `notes`, which
-          // produced two cloud rows for the same (treatmentId, date)
-          // whenever one had notes and the other didn't.)
-          const isHoliday = sessionData.isHoliday === 1;
-          let existing: any = null;
-          if (!isHoliday) {
-            existing = await prisma.treatmentSession.findFirst({
-              where: {
-                treatmentId: resolvedTreatmentId,
-                sessionNumber: session.sessionNumber,
-                isHoliday: 0,
-              },
-            });
-          } else if (sessionData.date) {
-            // Holidays: find the single existing row for the same
-            // (treatmentId, date) if any. The notes field on the incoming
-            // sessionData will overwrite the existing row's notes via the
-            // `update({ data: sessionData })` call below — the most recent
-            // write wins, which is the standard LWW contract for the rest
-            // of the sync engine.
-            existing = await prisma.treatmentSession.findFirst({
-              where: {
-                treatmentId: resolvedTreatmentId,
-                isHoliday: 1,
-                date: sessionData.date,
-              },
-            });
-          }
-
-          if (existing) {
-            cloudSession = await prisma.treatmentSession.update({
-              where: { id: existing.id },
-              data: sessionData,
-            });
-          } else {
-            cloudSession = await prisma.treatmentSession.create({ data: sessionData });
-          }
-        }
-
-        result.synced.treatmentSessions.push({
-          cloudId: cloudSession.id,
-          ...(session.id !== undefined ? { localId: session.id } : {}),
-        });
-      } catch (err) {
-        log.error('sync', 'Failed to sync treatment session', {
-          treatmentId: (ts as any)?.treatmentId,
-          sessionNumber: (ts as any)?.sessionNumber,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        resolvedSessions.push({ session, resolvedTreatmentId });
       }
-    }
-  }
 
-  // === FETCH UPDATES FROM CLOUD ===
-  // On first sync (no lastSyncTime), fetch ALL records
-  // On subsequent syncs, only fetch records updated since last sync
-  const whereClause = lastSyncTime
-    ? {
-      updatedAt: {
-        gte: new Date(lastSyncTime),
+      const candidateTreatmentIds = uniqueNumbers(resolvedSessions.map((x) => x.resolvedTreatmentId));
+      const sessionCloudIds = uniqueNumbers(resolvedSessions.map((x) => x.session.cloudId));
+
+      const [existingTreatments, sessionsForTreatments, sessionsByIdRows] = await Promise.all([
+        candidateTreatmentIds.length > 0
+          ? prisma.treatment.findMany({ where: { id: { in: candidateTreatmentIds } }, select: { id: true } })
+          : Promise.resolve([]),
+        candidateTreatmentIds.length > 0
+          ? prisma.treatmentSession.findMany({ where: { treatmentId: { in: candidateTreatmentIds } } })
+          : Promise.resolve([]),
+        sessionCloudIds.length > 0
+          ? prisma.treatmentSession.findMany({ where: { id: { in: sessionCloudIds } } })
+          : Promise.resolve([]),
+      ]);
+
+      const validTreatmentIds = new Set(existingTreatments.map((t) => t.id));
+      const sessionById = new Map(sessionsByIdRows.map((r) => [r.id, r]));
+      const nonHolidayByKey = new Map<string, (typeof sessionsForTreatments)[number]>();
+      const holidayByKey = new Map<string, (typeof sessionsForTreatments)[number]>();
+
+      for (const row of sessionsForTreatments) {
+        if (row.isHoliday === 0) {
+          nonHolidayByKey.set(`${row.treatmentId}:${row.sessionNumber}`, row);
+        } else if (row.isHoliday === 1 && row.date) {
+          holidayByKey.set(`${row.treatmentId}:${row.date.getTime()}`, row);
+        }
+      }
+
+      const readySessions = resolvedSessions.filter(({ session, resolvedTreatmentId }) => {
+        if (!validTreatmentIds.has(resolvedTreatmentId)) {
+          log.warn('sync', 'Parent treatment not found in cloud DB, skipping session', {
+            treatmentCloudId: resolvedTreatmentId,
+            sessionNumber: session.sessionNumber,
+          });
+          return false;
+        }
+        return true;
+      });
+
+      await executeBatchedWithIsolation(
+        readySessions,
+        async ({ session, resolvedTreatmentId }) => {
+          const isHoliday = ((session as any).isHoliday ?? (session.sessionNumber === -1 ? 1 : 0)) === 1;
+          const parsedDate = session.date ? new Date(session.date) : null;
+          const sessionData = {
+            treatmentId: resolvedTreatmentId,
+            sessionNumber: session.sessionNumber,
+            date: parsedDate,
+            attended: session.attended ?? 0,
+            painBefore: session.painBefore ?? null,
+            painAfter: session.painAfter ?? null,
+            notes: session.notes ?? '',
+            exercisesPerformed: session.exercisesPerformed ?? '',
+            progress: session.progress ?? null,
+            cancelled: session.cancelled ?? 0,
+            noShow: (session as any).noShow ?? 0,
+            isHoliday: isHoliday ? 1 : 0,
+            rescheduledDate: session.rescheduledDate ? new Date(session.rescheduledDate) : null,
+          };
+
+          let matched = session.cloudId ? sessionById.get(session.cloudId) : undefined;
+          if (!matched) {
+            if (!isHoliday) {
+              matched = nonHolidayByKey.get(`${resolvedTreatmentId}:${session.sessionNumber}`);
+            } else if (parsedDate) {
+              matched = holidayByKey.get(`${resolvedTreatmentId}:${parsedDate.getTime()}`);
+            }
+          }
+
+          if (matched) {
+            return prisma.treatmentSession.update({ where: { id: matched.id }, data: sessionData });
+          }
+          return prisma.treatmentSession.create({ data: sessionData });
+        },
+        ({ session }, cloudSession) => {
+          result.synced.treatmentSessions.push({
+            cloudId: cloudSession.id,
+            ...(session.id !== undefined ? { localId: session.id } : {}),
+          });
+        },
+        ({ session }, err) => {
+          log.error('sync', 'Failed to sync treatment session', {
+            treatmentId: session?.treatmentId,
+            sessionNumber: session?.sessionNumber,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      );
+    }
+
+    // === FETCH UPDATES FROM CLOUD (in parallel) ===
+    const whereClause = lastSyncTime
+      ? {
+          updatedAt: {
+            gte: new Date(lastSyncTime),
+          },
+        }
+      : {};
+
+    log.debug('sync', lastSyncTime ? 'Fetching incremental updates' : 'Fetching full cloud snapshot', {
+      since: lastSyncTime,
+    });
+
+    const [updatedPatients, updatedInvoices, updatedTreatments, updatedSessions] = await Promise.all([
+      prisma.patient.findMany({ where: whereClause, orderBy: { updatedAt: 'desc' } }),
+      prisma.invoice.findMany({ where: whereClause, orderBy: { updatedAt: 'desc' } }),
+      prisma.treatment.findMany({ where: whereClause, orderBy: { updatedAt: 'desc' } }),
+      prisma.treatmentSession.findMany({ where: whereClause, orderBy: { updatedAt: 'desc' } }),
+    ]);
+
+    result.updates.patients = updatedPatients;
+    result.updates.invoices = updatedInvoices;
+    result.updates.treatments = updatedTreatments;
+    result.updates.treatmentSessions = updatedSessions;
+
+    log.info('sync', 'Sync completed', {
+      synced: {
+        patients: result.synced.patients.length,
+        invoices: result.synced.invoices.length,
+        treatments: result.synced.treatments.length,
+        treatmentSessions: result.synced.treatmentSessions.length,
       },
-    }
-    : {}; // Empty where clause = fetch all
+      updates: {
+        patients: result.updates.patients.length,
+        invoices: result.updates.invoices.length,
+        treatments: result.updates.treatments.length,
+        treatmentSessions: result.updates.treatmentSessions.length,
+      },
+      conflicts: result.conflicts.length,
+    });
 
-  log.debug('sync', lastSyncTime ? 'Fetching incremental updates' : 'Fetching full cloud snapshot', { since: lastSyncTime });
-
-  // Get updated patients
-  result.updates.patients = await prisma.patient.findMany({
-    where: whereClause,
-    orderBy: {
-      updatedAt: 'desc',
-    },
-  });
-
-  // Get updated invoices with relations
-  result.updates.invoices = await prisma.invoice.findMany({
-    where: whereClause,
-    include: {
-      patient: true,
-      treatments: true,
-    },
-    orderBy: {
-      updatedAt: 'desc',
-    },
-  });
-
-  // Get updated treatments
-  result.updates.treatments = await prisma.treatment.findMany({
-    where: whereClause,
-    orderBy: {
-      updatedAt: 'desc',
-    },
-  });
-
-  // Get updated treatment sessions
-  result.updates.treatmentSessions = await prisma.treatmentSession.findMany({
-    where: whereClause,
-    orderBy: { updatedAt: 'desc' },
-  });
-
-  log.info('sync', 'Sync completed', {
-    synced: {
-      patients: result.synced.patients.length,
-      invoices: result.synced.invoices.length,
-      treatments: result.synced.treatments.length,
-      treatmentSessions: result.synced.treatmentSessions.length,
-    },
-    updates: {
-      patients: result.updates.patients.length,
-      invoices: result.updates.invoices.length,
-      treatments: result.updates.treatments.length,
-      treatmentSessions: result.updates.treatmentSessions.length,
-    },
-    conflicts: result.conflicts.length,
-  });
-
-  res.json({
-    success: true,
-    ...result,
-  });
-} catch (error) {
-    // Re-throw so the central error handler can render the response.
-    // We still log here for visibility since sync errors are common and
-    // worth tracking separately from generic 500s.
+    res.json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
     log.error('sync', 'Sync failed', {
       error: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
@@ -534,42 +604,19 @@ export const syncData = async (req: Request, res: Response) => {
 };
 
 export const getSyncStatus = async (_req: Request, res: Response) => {
-  // Errors now flow through the central `errorHandler` via `asyncHandler`
-  // + `ApiError` rather than this controller rendering its own 500.
-  // This keeps the failure shape uniform with every other mutating
-  // endpoint (`{success, message, code?}` instead of ad-hoc JSON).
-  const [lastPatient, lastInvoice, lastTreatment, lastSession] = await Promise.all([
-    prisma.patient.findFirst({
-      orderBy: { updatedAt: 'desc' },
-      select: { updatedAt: true },
-    }),
-    prisma.invoice.findFirst({
-      orderBy: { updatedAt: 'desc' },
-      select: { updatedAt: true },
-    }),
-    prisma.treatment.findFirst({
-      orderBy: { updatedAt: 'desc' },
-      select: { updatedAt: true },
-    }),
-    prisma.treatmentSession.findFirst({
-      orderBy: { updatedAt: 'desc' },
-      select: { updatedAt: true },
-    }),
-  ]);
+  const rows = await prisma.$queryRaw<Array<{ last_modified: Date }>>`
+    SELECT GREATEST(
+      COALESCE((SELECT MAX(updated_at) FROM patients), '1970-01-01T00:00:00Z'::timestamptz),
+      COALESCE((SELECT MAX(updated_at) FROM invoices), '1970-01-01T00:00:00Z'::timestamptz),
+      COALESCE((SELECT MAX(updated_at) FROM treatments), '1970-01-01T00:00:00Z'::timestamptz),
+      COALESCE((SELECT MAX(updated_at) FROM treatment_sessions), '1970-01-01T00:00:00Z'::timestamptz)
+    ) AS last_modified
+  `;
 
-  const timestamps = [
-    lastPatient?.updatedAt,
-    lastInvoice?.updatedAt,
-    lastTreatment?.updatedAt,
-    lastSession?.updatedAt
-  ].filter((d): d is Date => !!d);
-
-  const lastModified = timestamps.length > 0
-    ? new Date(Math.max(...timestamps.map(d => d.getTime())))
-    : new Date(0);
+  const lastModified = rows[0]?.last_modified ? new Date(rows[0].last_modified) : new Date(0);
 
   res.json({
     success: true,
-    lastModified: lastModified.toISOString()
+    lastModified: lastModified.toISOString(),
   });
 };

@@ -29,7 +29,7 @@ services:
     container_name: srp_backend
     ports:
       - "3100:3000"
-    # Load env vars from .env.docker (local Postgres, no Accelerate)
+    # Load env vars from .env.docker (local Postgres)
     env_file:
       - .env.docker
     # Override specific vars to ensure container-internal hostname is used

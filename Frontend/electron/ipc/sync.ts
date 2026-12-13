@@ -25,9 +25,9 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
 
             const result = await syncEngine.performSync(true);
 
-            // Reset auto-sync timer after manual sync (restart 10-minute countdown)
+            // Reset auto-sync timer after manual sync (restart 30-minute countdown)
             if (result.success) {
-                syncEngine.resetAutoSyncTimer(10 * 60 * 1000); // 10 minutes
+                syncEngine.resetAutoSyncTimer(30 * 60 * 1000); // 30 minutes
                 return { success: true, result };
             }
 
