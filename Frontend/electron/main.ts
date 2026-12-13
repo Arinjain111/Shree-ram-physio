@@ -36,10 +36,16 @@ let mainWindow: BrowserWindow | null = null;
 let syncEngine: PrismaSyncEngine | null = null;
 let isExiting = false;
 let isShuttingDown = false;
+let launchSyncTimer: NodeJS.Timeout | null = null;
 
 async function handleShutdownWithSync(): Promise<void> {
   if (isShuttingDown || isExiting) return;
   isShuttingDown = true;
+
+  if (launchSyncTimer) {
+    clearTimeout(launchSyncTimer);
+    launchSyncTimer = null;
+  }
 
   if (syncEngine) {
     try {
@@ -56,13 +62,18 @@ async function handleShutdownWithSync(): Promise<void> {
 
         if (isConnected) {
           let syncSucceeded = false;
+          let syncErrorMessage: string | undefined;
           try {
-            const result = await syncEngine.performSync(true);
+            const result = await syncEngine.performSync(true, { allowDuringShutdown: true });
             syncSucceeded = result.success;
+            if (!result.success) {
+              syncErrorMessage = result.message;
+            }
             logger.info('app', 'Shutdown sync finished', { success: result.success, result: result.message });
           } catch (err) {
+            syncErrorMessage = err instanceof Error ? err.message : String(err);
             logger.warn('app', 'Shutdown sync encountered error', {
-              error: err instanceof Error ? err.message : String(err),
+              error: syncErrorMessage,
             });
           }
 
@@ -72,16 +83,19 @@ async function handleShutdownWithSync(): Promise<void> {
             await disconnectPrisma();
             app.exit(0);
           } else {
-            // Keep ShutdownSyncModal open so user can Retry Connection or Close Anyway
+            // Keep ShutdownSyncModal open and allow user's Retry Connection click
+            syncEngine.setShuttingDown(false);
             const updatedSummary = await syncEngine.getPendingSummary();
             mainWindow.webContents.send('show-exit-sync-dialog', {
               isConnected: false,
               summary: updatedSummary,
+              errorMessage: syncErrorMessage || 'Cloud sync failed. Please retry or close anyway.',
             });
             isShuttingDown = false;
           }
         } else {
           // Wait for user decision in ShutdownSyncModal (Retry or Close Anyway)
+          syncEngine.setShuttingDown(false);
           isShuttingDown = false;
         }
         return;
@@ -255,7 +269,8 @@ app.whenReady().then(async () => {
 
   // 4. Deferred background tasks (updates & launch sync; shutdown sync runs on close)
   setupAutoUpdates();
-  setTimeout(() => {
+  launchSyncTimer = setTimeout(() => {
+    launchSyncTimer = null;
     syncEngine?.performSync().catch((err) => {
       logger.warn('sync', 'Initial sync notice', { error: err instanceof Error ? err.message : String(err) });
     });

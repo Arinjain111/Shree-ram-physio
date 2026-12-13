@@ -42,13 +42,14 @@ const ShutdownSyncModal: React.FC = () => {
 
     const cleanupDialog = window.electronAPI.on('show-exit-sync-dialog', (data: any) => {
       if (data) {
-        setIsConnected(Boolean(data.isConnected));
+        const connected = Boolean(data.isConnected);
+        setIsConnected(connected);
         setSummary(data.summary || null);
         setProgress({
-          stage: data.isConnected ? 'uploading' : 'preparing',
+          stage: data.errorMessage ? 'error' : (connected ? 'uploading' : 'preparing'),
           completed: 0,
           total: data.summary?.total || 0,
-          message: data.isConnected ? 'Connecting to cloud database...' : 'Offline',
+          message: data.errorMessage || (connected ? 'Connecting to cloud database...' : 'Offline'),
         });
         setIsOpen(true);
       }
@@ -84,18 +85,30 @@ const ShutdownSyncModal: React.FC = () => {
           stage: 'uploading',
           message: 'Connection restored! Starting synchronization...',
         }));
-        // Trigger manual sync and exit once complete
-        const syncRes = await window.electronAPI.invoke('sync-now') as { success?: boolean };
+        // Trigger manual sync and exit once complete; on failure, return to Retry view
+        const syncRes = await window.electronAPI.invoke('sync-now') as { success?: boolean; error?: string };
         if (syncRes?.success) {
           setTimeout(() => {
             void window.electronAPI?.invoke('force-close-app');
           }, 600);
+        } else {
+          setIsConnected(false);
+          setProgress(prev => ({
+            ...prev,
+            stage: 'error',
+            message: syncRes?.error || 'Synchronization failed. Please retry or close anyway.',
+          }));
         }
       } else {
         setIsConnected(false);
       }
     } catch {
       setIsConnected(false);
+      setProgress(prev => ({
+        ...prev,
+        stage: 'error',
+        message: 'Synchronization failed. Please retry or close anyway.',
+      }));
     } finally {
       setIsRetrying(false);
     }
@@ -239,9 +252,12 @@ const ShutdownSyncModal: React.FC = () => {
               <div className="p-4 border rounded-2xl bg-amber-50/70 border-amber-200/80 text-amber-900 space-y-2.5">
                 <div className="flex items-center gap-2 text-sm font-bold text-amber-900">
                   <InformationCircleIcon className="w-5 h-5 text-amber-600 shrink-0" />
-                  <span>No Internet Connection</span>
+                  <span>{progress.stage === 'error' ? 'Cloud Sync Failed' : 'No Internet Connection'}</span>
                 </div>
                 <p className="text-xs leading-relaxed text-amber-800">
+                  {progress.stage === 'error' && progress.message ? (
+                    <span className="block mb-1.5 font-medium text-rose-700">{progress.message}</span>
+                  ) : null}
                   Your data is <strong>safely saved on this computer</strong>. When you next launch the app with internet access:
                 </p>
                 <div className="p-3 bg-white rounded-xl border border-amber-200/70 text-xs text-slate-700 font-medium shadow-2xs leading-relaxed">

@@ -15,6 +15,13 @@ export class PrismaSyncEngine {
   private isShuttingDown: boolean = false;
   private activeSyncPromise: Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> | null = null;
 
+  public setShuttingDown(value: boolean): void {
+    this.isShuttingDown = value;
+    if (value) {
+      this.pendingSync = false;
+    }
+  }
+
   public async waitForActiveSync(shuttingDown: boolean = true): Promise<void> {
     if (shuttingDown) {
       this.isShuttingDown = true;
@@ -98,22 +105,23 @@ export class PrismaSyncEngine {
         return { shouldSync: true, message: 'Local changes detected' };
       }
 
-      // If the latest sync was partial (e.g. preset upload/download failed), retry automatically
-      const latestLog = await this.prisma.syncLog.findFirst({
+      // No local changes — check last clean success and any newer partial sync
+      const lastSync = await this.prisma.syncLog.findFirst({
+        where: { status: 'success' },
         orderBy: { createdAt: 'desc' }
       });
 
-      if (latestLog?.status === 'partial') {
+      const newerPartial = await this.prisma.syncLog.findFirst({
+        where: {
+          status: 'partial',
+          ...(lastSync ? { createdAt: { gt: lastSync.createdAt } } : {}),
+        },
+        orderBy: { createdAt: 'desc' }
+      });
+
+      if (newerPartial) {
         return { shouldSync: true, message: 'Retrying after partial sync' };
       }
-
-      // No local changes, check server status
-      const lastSync = latestLog?.status === 'success'
-        ? latestLog
-        : await this.prisma.syncLog.findFirst({
-            where: { status: 'success' },
-            orderBy: { createdAt: 'desc' }
-          });
 
       if (!lastSync) {
         return { shouldSync: true, message: 'No previous sync found' };
@@ -157,7 +165,15 @@ export class PrismaSyncEngine {
   /**
    * Perform a full bidirectional sync
    */
-  async performSync(force: boolean = false): Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> {
+  async performSync(
+    force: boolean = false,
+    options?: { allowDuringShutdown?: boolean }
+  ): Promise<{ success: boolean; message: string; lastSyncTime?: string; errors?: string[]; stats?: any }> {
+    if (this.isShuttingDown && !options?.allowDuringShutdown) {
+      logger.debug('sync', 'Skipped — shutdown in progress');
+      return { success: false, message: 'Shutdown in progress' };
+    }
+
     if (this.isSyncing) {
       if (!force) {
         this.pendingSync = true;

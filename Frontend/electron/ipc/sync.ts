@@ -119,6 +119,7 @@ export function registerSyncHandlers(syncEngine: PrismaSyncEngine | null) {
         logger.info('app', 'Force close requested by user from exit dialog');
         if (syncEngine) {
             syncEngine.stopAutoSync();
+            await syncEngine.waitForActiveSync(true);
         }
         await disconnectPrisma();
         setImmediate(() => {
