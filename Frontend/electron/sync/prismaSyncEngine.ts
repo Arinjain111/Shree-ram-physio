@@ -901,6 +901,13 @@ export class PrismaSyncEngine {
       }
 
       const invoiceWriteOps: any[] = [];
+      const claimedNumbers = new Map<string, number>(); // invoiceNumber -> cloudId
+      for (const inv of allLocalInvoices) {
+        if (inv.invoiceNumber && inv.cloudId) {
+          claimedNumbers.set(inv.invoiceNumber, inv.cloudId);
+        }
+      }
+
       for (const cloudInvoice of updates.invoices || []) {
         const localPatient = patientByCloudId.get(cloudInvoice.patientId);
         if (!localPatient) {
@@ -908,7 +915,22 @@ export class PrismaSyncEngine {
           continue;
         }
 
-        let localInvoice = invoiceByNumber.get(cloudInvoice.invoiceNumber) || invoiceByCloudId.get(cloudInvoice.id);
+        const localInvoice = invoiceByCloudId.get(cloudInvoice.id) || invoiceByNumber.get(cloudInvoice.invoiceNumber);
+
+        // SQLite enforces global invoice_number uniqueness while Postgres enforces (patient_id, invoice_number).
+        // Disambiguate locally if another cloud invoice already claimed this invoiceNumber.
+        let targetInvoiceNumber = cloudInvoice.invoiceNumber;
+        const ownerCloudId = claimedNumbers.get(targetInvoiceNumber);
+        if (ownerCloudId !== undefined && ownerCloudId !== cloudInvoice.id) {
+          targetInvoiceNumber = `${cloudInvoice.invoiceNumber}-${cloudInvoice.id}`;
+          logger.warn('sync', 'Duplicate invoiceNumber across cloud patients; disambiguating locally', {
+            originalNumber: cloudInvoice.invoiceNumber,
+            localNumber: targetInvoiceNumber,
+            cloudId: cloudInvoice.id,
+            existingOwnerCloudId: ownerCloudId,
+          });
+        }
+        claimedNumbers.set(targetInvoiceNumber, cloudInvoice.id);
 
         const invoicePayload = {
           cloudId: cloudInvoice.id,
@@ -930,11 +952,11 @@ export class PrismaSyncEngine {
         if (localInvoice) {
           invoiceWriteOps.push(this.prisma.invoice.update({
             where: { id: localInvoice.id },
-            data: invoicePayload
+            data: { ...invoicePayload, invoiceNumber: targetInvoiceNumber }
           }));
         } else {
           invoiceWriteOps.push(this.prisma.invoice.create({
-            data: { ...invoicePayload, invoiceNumber: cloudInvoice.invoiceNumber }
+            data: { ...invoicePayload, invoiceNumber: targetInvoiceNumber }
           }));
         }
       }
