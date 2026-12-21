@@ -25,24 +25,14 @@ export const getNextInvoiceNumber = async (req: Request, res: Response) => {
       throw new ApiError(400, 'Invalid patientId', { code: 'INVALID_PATIENT_ID' });
     }
 
-    // Get the highest numeric invoice number across ALL patients so the next
-    // number is guaranteed unique globally (and hence acceptable to the local
-    // SQLite `invoice_number UNIQUE` constraint).
-    const lastInvoices = await tx.invoice.findMany({
-      orderBy: { invoiceNumber: 'desc' },
-      select: { invoiceNumber: true },
-      take: 200,
-    });
-
-    let maxNum = 0;
-    for (const inv of lastInvoices) {
-      if (!inv.invoiceNumber) continue;
-      const match = inv.invoiceNumber.match(/(\d+)$/);
-      if (match && match[1]) {
-        const n = parseInt(match[1], 10);
-        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
-      }
-    }
+    // Get the highest leading numeric invoice number across ALL patients
+    // (handles suffixed historical duplicates like '0422-A' cleanly).
+    const maxRows = await tx.$queryRaw<Array<{ max_num: number | null }>>`
+      SELECT MAX(CAST(substring(invoice_number FROM '^([0-9]+)') AS INTEGER)) AS max_num
+      FROM invoices
+      WHERE invoice_number ~ '^[0-9]+'
+    `;
+    const maxNum = Number(maxRows[0]?.max_num ?? 0) || 0;
 
     // Generate next number with padding
     const nextNum = (maxNum + 1).toString().padStart(4, '0');

@@ -12,6 +12,18 @@ export function formatDate(date: Date | string): string {
 }
 
 /**
+ * Format date to DD/MM/YYYY (e.g., "27/06/2026")
+ */
+export function formatDateDDMMYYYY(date: Date | string): string {
+  const d = new Date(date);
+  if (isNaN(d.getTime())) return '';
+  const day = String(d.getDate()).padStart(2, '0');
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const year = d.getFullYear();
+  return `${day}/${month}/${year}`;
+}
+
+/**
  * Format date to display format (e.g., "Jan 15, 2024")
  */
 export function formatDateDisplay(date: Date | string): string {

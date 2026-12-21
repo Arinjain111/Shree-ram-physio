@@ -744,7 +744,7 @@ export function registerInvoiceHandlers() {
 
       let localMax = 0;
       if (lastInvoice && lastInvoice.invoiceNumber) {
-        const match = lastInvoice.invoiceNumber.match(/(\d+)$/);
+        const match = lastInvoice.invoiceNumber.match(/^\s*(\d+)/);
         if (match) {
           localMax = parseInt(match[1], 10);
         }

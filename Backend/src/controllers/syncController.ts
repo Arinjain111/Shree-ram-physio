@@ -648,7 +648,23 @@ export const syncData = async (req: Request, res: Response) => {
       prisma.treatmentSession.findMany({ where: whereClause, orderBy: { updatedAt: 'desc' } }),
     ]);
 
-    result.updates.patients = updatedPatients;
+    // Ensure incremental invoice updates always include their parent patients
+    // (e.g. if an invoice was updated directly in SQL or the client missed a patient).
+    let finalPatients = updatedPatients;
+    if (lastSyncTime && updatedInvoices.length > 0) {
+      const includedPatientIds = new Set(updatedPatients.map((p) => p.id));
+      const missingPatientIds = uniqueNumbers(
+        updatedInvoices.map((inv) => inv.patientId).filter((pid) => !includedPatientIds.has(pid))
+      );
+      if (missingPatientIds.length > 0) {
+        const extraPatients = await prisma.patient.findMany({
+          where: { id: { in: missingPatientIds } },
+        });
+        finalPatients = [...updatedPatients, ...extraPatients];
+      }
+    }
+
+    result.updates.patients = finalPatients;
     result.updates.invoices = updatedInvoices;
     result.updates.treatments = updatedTreatments;
     result.updates.treatmentSessions = updatedSessions;

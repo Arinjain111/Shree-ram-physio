@@ -19,7 +19,6 @@ const TreatmentSettings = lazy(() => import('./pages/TreatmentSettings'));
 const Settings = lazy(() => import('./pages/Settings'));
 const Finances = lazy(() => import('./pages/Finances'));
 const Reports = lazy(() => import('./pages/Reports'));
-const TodayDashboard = lazy(() => import('./pages/TodayDashboard'));
 
 function App() {
   return (
@@ -31,12 +30,10 @@ function App() {
         <Routes>
           <Route path="/" element={<PageLoader><Home /></PageLoader>} />
 
-          {/* Patients & Attendance Hub */}
+          {/* Patient Records Hub */}
           <Route element={<HubLayout tabs={[
-            { label: 'Attendance & Schedule', path: '/today' },
             { label: 'Patient Records', path: '/database-find' }
           ]} />}>
-            <Route path="/today" element={<PageLoader><TodayDashboard /></PageLoader>} />
             <Route path="/database-find" element={<PageLoader><DatabaseFind /></PageLoader>} />
           </Route>
 

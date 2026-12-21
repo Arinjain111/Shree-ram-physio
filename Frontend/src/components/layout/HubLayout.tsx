@@ -23,7 +23,6 @@ const ROUTE_CHUNK_LOADERS: Record<string, () => Promise<unknown>> = {
   '/settings': () => import('@/pages/Settings'),
   '/treatment-settings': () => import('@/pages/TreatmentSettings'),
   '/database-find': () => import('@/pages/DatabaseFind'),
-  '/today': () => import('@/pages/TodayDashboard'),
 };
 
 const preloaders: Record<string, () => void> = Object.fromEntries(

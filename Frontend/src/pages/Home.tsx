@@ -7,11 +7,11 @@ const Home = () => {
 
   const hubs = [
     {
-      title: 'Patients & Attendance',
+      title: 'Patient Records',
       icon: UsersIcon,
-      description: 'Manage daily attendance, track treatment sessions, and browse full patient records.',
-      features: ['Attendance & Schedule', 'Patient Records'],
-      path: '/today',
+      description: 'Browse patient profiles, invoice history, payments, and treatment records.',
+      features: ['Patient Records', 'Invoice History'],
+      path: '/database-find',
       color: 'from-indigo-500 to-purple-600',
       textColor: 'text-indigo-600',
       bgLight: 'bg-indigo-50/60',

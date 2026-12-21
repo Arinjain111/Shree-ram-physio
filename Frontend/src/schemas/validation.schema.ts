@@ -89,7 +89,7 @@ export const ValidFutureDateStringSchema = z.string()
 export const InvoiceSchema = z.object({
   id: z.number().int().positive().nullish(),
   invoiceNumber: z.string()
-    .regex(/^\d{4}$/, 'Invoice number must be 4 digits')
+    .regex(/^\d{4}(-[A-Z])?$/, 'Invoice number must be 4 digits (optional -A suffix)')
     .min(1, 'Invoice number is required'),
   patientId: z.number().int().positive(),
   date: ValidDateStringSchema,

@@ -11,6 +11,7 @@ import Pagination from '@/components/ui/Pagination';
 import type { DatabaseInvoice } from '@/types/database.types';
 import type { InvoiceData } from '@/schemas/validation.schema';
 import { ipcRenderer } from '@/lib/ipc';
+import { formatDateDDMMYYYY } from '@/utils/dateUtils';
 
 // Helper for colors
 const COLORS = [
@@ -36,6 +37,7 @@ export const SyncStatusDot = ({ status }: { status?: string }) => {
 
 type SortOption = 'Name A-Z' | 'Name Z-A' | 'Most Recent' | 'Highest Paid';
 type SyncFilterOption = 'All' | 'Synced' | 'Pending';
+type PaymentFilterOption = 'All' | 'Paid' | 'Due';
 
 const DatabaseFind = () => {
   const { showToast } = useUI();
@@ -60,15 +62,26 @@ const DatabaseFind = () => {
   const [sortOption, setSortOption] = useState<SortOption>('Name A-Z');
   const [alphabetFilter, setAlphabetFilter] = useState<string | null>(null);
   const [syncFilter, setSyncFilter] = useState<SyncFilterOption>('All');
+  const [paymentFilter, setPaymentFilter] = useState<PaymentFilterOption>('All');
 
-  // Close dropdowns on click outside
+  // Close dropdowns on click outside or Escape key
   useEffect(() => {
     const handler = (e: MouseEvent) => {
       if (manageRef.current && !manageRef.current.contains(e.target as Node)) setShowManageOptions(false);
       if (filterRef.current && !filterRef.current.contains(e.target as Node)) setShowFilterOptions(false);
     };
+    const keyHandler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowManageOptions(false);
+        setShowFilterOptions(false);
+      }
+    };
     document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    document.addEventListener('keydown', keyHandler);
+    return () => {
+      document.removeEventListener('mousedown', handler);
+      document.removeEventListener('keydown', keyHandler);
+    };
   }, []);
 
   const loadInvoices = async () => {
@@ -156,6 +169,15 @@ const DatabaseFind = () => {
       });
     }
 
+    if (paymentFilter !== 'All') {
+      result = result.filter(([, invs]) => {
+        if (paymentFilter === 'Paid') {
+          return invs.every(inv => (inv.paymentStatus || '').toLowerCase() === 'paid');
+        }
+        return invs.some(inv => (inv.paymentStatus || 'unpaid').toLowerCase() !== 'paid');
+      });
+    }
+
     if (sortOption !== 'Most Recent' as any) {
       // Just to satisfy the original code structure if needed
     }
@@ -172,21 +194,34 @@ const DatabaseFind = () => {
                 return totalB - totalA;
             }
             case 'Most Recent': {
-                const parseInvNum = (invs: DatabaseInvoice[]) => Math.max(...invs.map(inv => parseInt(inv.invoiceNumber.replace(/\D/g, '')) || 0));
-                return parseInvNum(invsB) - parseInvNum(invsA);
+                const maxVisitDate = (invs: DatabaseInvoice[]) =>
+                  Math.max(...invs.map(inv => new Date(inv.date).getTime() || 0));
+                const dateDiff = maxVisitDate(invsB) - maxVisitDate(invsA);
+                if (dateDiff !== 0) return dateDiff;
+                const latestDate = maxVisitDate(invsA);
+                const maxLeadingInvNum = (invs: DatabaseInvoice[]) =>
+                  Math.max(
+                    ...invs
+                      .filter(inv => (new Date(inv.date).getTime() || 0) === latestDate)
+                      .map(inv => parseInt(inv.invoiceNumber.match(/^(\d+)/)?.[1] || '0', 10))
+                  );
+                const numDiff = maxLeadingInvNum(invsB) - maxLeadingInvNum(invsA);
+                if (numDiff !== 0) return numDiff;
+                const maxId = (invs: DatabaseInvoice[]) => Math.max(...invs.map(inv => inv.id || 0));
+                return maxId(invsB) - maxId(invsA);
             }
             default: return 0;
         }
     });
 
     return result;
-  }, [allPatientGroups, debouncedSearchQuery, alphabetFilter, sortOption, syncFilter]);
+  }, [allPatientGroups, debouncedSearchQuery, alphabetFilter, sortOption, syncFilter, paymentFilter]);
 
   const totalPages = Math.max(1, Math.ceil(processedGroups.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const paginatedGroups = processedGroups.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-  useEffect(() => { setPage(1); }, [debouncedSearchQuery, alphabetFilter, sortOption, syncFilter]);
+  useEffect(() => { setPage(1); }, [debouncedSearchQuery, alphabetFilter, sortOption, syncFilter, paymentFilter]);
 
   // Update selected patient references if underlying data changes
   useEffect(() => {
@@ -235,7 +270,7 @@ const DatabaseFind = () => {
   };
 
   return (
-    <div className="w-full min-h-fit bg-slate-50/50 flex flex-col -mx-6 px-6">
+    <div className="w-full min-h-fit bg-slate-50/50 flex flex-col -mx-3 px-3">
         <PageHeader 
           breadcrumb="Patients"
           title="Patient Records"
@@ -312,13 +347,13 @@ const DatabaseFind = () => {
         />
 
         {/* Layout: Sidebar (Master) + Main Canvas (Detail) */}
-        <div className="flex-1 flex flex-col lg:flex-row gap-6 mt-4">
+        <div className="flex-1 flex flex-col lg:flex-row gap-4 mt-2">
             
             {/* Sidebar: Patient Master List */}
-            <div className="w-full lg:w-96 flex flex-col shrink-0 h-[calc(100vh-160px)]">
+            <div className="w-full lg:w-80 flex flex-col shrink-0 h-[calc(100vh-120px)]">
                 
                 {/* Search & Filter Header */}
-                <div className="mb-4 flex gap-2">
+                <div className="mb-2.5 flex gap-2">
                     <div className="relative flex-1">
                         <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                             <SearchIcon className="h-4 w-4 text-slate-400" />
@@ -340,24 +375,48 @@ const DatabaseFind = () => {
                     {/* Unified Filter/Sort Dropdown */}
                     <div className="relative" ref={filterRef}>
                         <button 
+                            type="button"
                             onClick={() => setShowFilterOptions(!showFilterOptions)}
-                            className={`p-2.5 border rounded-xl flex items-center justify-center transition-colors shadow-xs ${showFilterOptions || alphabetFilter ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                            aria-expanded={showFilterOptions}
+                            aria-label="Filter and sort patients"
+                            className={`p-2.5 border rounded-xl flex items-center justify-center transition-colors shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${showFilterOptions || alphabetFilter || syncFilter !== 'All' || paymentFilter !== 'All' || (sortOption !== 'Name A-Z' && sortOption !== 'Most Recent') ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}
                             title="Filter & Sort"
                         >
                             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" /></svg>
-                            {(alphabetFilter || syncFilter !== 'All') && <span className="absolute -top-1 -right-1 w-3 h-3 bg-indigo-500 rounded-full border-2 border-white"></span>}
+                            {(alphabetFilter || syncFilter !== 'All' || paymentFilter !== 'All' || (sortOption !== 'Name A-Z' && sortOption !== 'Most Recent')) && <span className="absolute -top-1 -right-1 w-3 h-3 bg-indigo-500 rounded-full border-2 border-white"></span>}
                         </button>
                         
                         {showFilterOptions && (
-                            <div className="absolute top-full right-0 mt-2 w-72 bg-white border border-slate-200 rounded-2xl shadow-xl z-50 p-4 flex flex-col gap-4">
+                            <div className="absolute top-full right-0 mt-2 w-80 bg-white border border-slate-200 rounded-2xl shadow-xl z-50 p-4 flex flex-col gap-3.5">
+                                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                                    <span className="text-xs font-semibold text-slate-600">
+                                        {processedGroups.length} of {allPatientGroups.length} patients
+                                    </span>
+                                    {(syncFilter !== 'All' || paymentFilter !== 'All' || sortOption !== 'Name A-Z' || alphabetFilter) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setSyncFilter('All');
+                                                setPaymentFilter('All');
+                                                setSortOption('Name A-Z');
+                                                setAlphabetFilter(null);
+                                            }}
+                                            className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 hover:underline"
+                                        >
+                                            Reset all
+                                        </button>
+                                    )}
+                                </div>
+
                                 <div>
-                                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">Sync Status</h4>
-                                    <div className="grid grid-cols-3 gap-2">
+                                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">Sync Status</h4>
+                                    <div className="grid grid-cols-3 gap-1.5">
                                         {(['All', 'Synced', 'Pending'] as SyncFilterOption[]).map(opt => (
                                             <button 
                                                 key={opt}
+                                                type="button"
                                                 onClick={() => setSyncFilter(opt)}
-                                                className={`py-1.5 px-2 text-xs rounded-lg border text-center transition-all ${syncFilter === opt ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-bold shadow-sm' : 'bg-white border-slate-100 text-slate-500 hover:border-slate-300'}`}
+                                                className={`py-1.5 px-2 text-xs rounded-lg border text-center transition-all ${syncFilter === opt ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-bold shadow-xs' : 'bg-white border-slate-200/80 text-slate-600 hover:border-slate-300'}`}
                                             >
                                                 {opt}
                                             </button>
@@ -365,16 +424,35 @@ const DatabaseFind = () => {
                                     </div>
                                 </div>
 
-                                <div className="h-px bg-slate-100 my-1"></div>
+                                <div>
+                                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">Payment Status</h4>
+                                    <div className="grid grid-cols-3 gap-1.5">
+                                        {([
+                                            { key: 'All', label: 'All' },
+                                            { key: 'Paid', label: 'Paid' },
+                                            { key: 'Due', label: 'Due / Unpaid' },
+                                        ] as Array<{ key: PaymentFilterOption; label: string }>).map(opt => (
+                                            <button
+                                                key={opt.key}
+                                                type="button"
+                                                onClick={() => setPaymentFilter(opt.key)}
+                                                className={`py-1.5 px-2 text-xs rounded-lg border text-center transition-all ${paymentFilter === opt.key ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-bold shadow-xs' : 'bg-white border-slate-200/80 text-slate-600 hover:border-slate-300'}`}
+                                            >
+                                                {opt.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
 
                                 <div>
-                                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">Sort By</h4>
-                                    <div className="grid grid-cols-2 gap-2">
+                                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">Sort By</h4>
+                                    <div className="grid grid-cols-2 gap-1.5">
                                         {(['Name A-Z', 'Name Z-A', 'Most Recent', 'Highest Paid'] as SortOption[]).map(opt => (
                                             <button 
                                                 key={opt}
+                                                type="button"
                                                 onClick={() => setSortOption(opt)}
-                                                className={`py-1.5 px-2 text-sm rounded-lg border text-center transition-all ${sortOption === opt ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-semibold' : 'bg-white border-slate-100 text-slate-600 hover:border-slate-300'}`}
+                                                className={`py-1.5 px-2 text-xs rounded-lg border text-center transition-all ${sortOption === opt ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-bold shadow-xs' : 'bg-white border-slate-200/80 text-slate-600 hover:border-slate-300'}`}
                                             >
                                                 {opt}
                                             </button>
@@ -383,19 +461,20 @@ const DatabaseFind = () => {
                                 </div>
                                 
                                 <div>
-                                    <div className="flex items-center justify-between mb-2">
-                                        <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Alphabet Filter</h4>
+                                    <div className="flex items-center justify-between mb-1.5">
+                                        <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Starts With</h4>
                                         {alphabetFilter && (
-                                            <button onClick={() => setAlphabetFilter(null)} className="text-[10px] text-indigo-600 font-semibold hover:underline">Clear</button>
+                                            <button type="button" onClick={() => setAlphabetFilter(null)} className="text-[10px] text-indigo-600 font-semibold hover:underline">Clear</button>
                                         )}
                                     </div>
-                                    <div className="flex flex-wrap gap-1">
+                                    <div className="grid grid-cols-9 gap-1">
                                         {ALPHABET.map(letter => (
                                             <button
                                                 key={letter}
-                                                onClick={() => setAlphabetFilter(letter)}
-                                                className={`w-7 h-7 rounded-md flex items-center justify-center text-xs font-medium transition-all ${
-                                                    alphabetFilter === letter ? 'bg-indigo-600 text-white shadow-md' : 'bg-slate-50 text-slate-600 hover:bg-slate-200'
+                                                type="button"
+                                                onClick={() => setAlphabetFilter(prev => prev === letter ? null : letter)}
+                                                className={`h-7 rounded-md flex items-center justify-center text-xs font-medium transition-all ${
+                                                    alphabetFilter === letter ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 hover:bg-slate-200'
                                                 }`}
                                             >
                                                 {letter}
@@ -408,6 +487,78 @@ const DatabaseFind = () => {
                     </div>
                 </div>
 
+                {/* Quick & Active Filter Pills */}
+                <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+                    <button
+                        type="button"
+                        aria-pressed={sortOption === 'Most Recent'}
+                        onClick={() => setSortOption(prev => prev === 'Most Recent' ? 'Name A-Z' : 'Most Recent')}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                            sortOption === 'Most Recent'
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:border-slate-300'
+                        }`}
+                    >
+                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                        <span>Most Recent</span>
+                    </button>
+
+                    {syncFilter !== 'All' && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            <span>Status: {syncFilter}</span>
+                            <button
+                                type="button"
+                                onClick={() => setSyncFilter('All')}
+                                className="hover:text-indigo-900 rounded-full p-0.5 hover:bg-indigo-100 transition-colors"
+                                aria-label="Clear sync status filter"
+                            >
+                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
+                            </button>
+                        </span>
+                    )}
+                    {paymentFilter !== 'All' && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            <span>Payment: {paymentFilter === 'Paid' ? 'Paid' : 'Due / Unpaid'}</span>
+                            <button
+                                type="button"
+                                onClick={() => setPaymentFilter('All')}
+                                className="hover:text-indigo-900 rounded-full p-0.5 hover:bg-indigo-100 transition-colors"
+                                aria-label="Clear payment status filter"
+                            >
+                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
+                            </button>
+                        </span>
+                    )}
+                    {sortOption !== 'Name A-Z' && sortOption !== 'Most Recent' && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            <span>Sort: {sortOption}</span>
+                            <button
+                                type="button"
+                                onClick={() => setSortOption('Name A-Z')}
+                                className="hover:text-indigo-900 rounded-full p-0.5 hover:bg-indigo-100 transition-colors"
+                                aria-label="Reset sort order"
+                            >
+                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
+                            </button>
+                        </span>
+                    )}
+                    {alphabetFilter && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            <span>Starts with: {alphabetFilter}</span>
+                            <button
+                                type="button"
+                                onClick={() => setAlphabetFilter(null)}
+                                className="hover:text-indigo-900 rounded-full p-0.5 hover:bg-indigo-100 transition-colors"
+                                aria-label="Clear alphabet filter"
+                            >
+                                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" /></svg>
+                            </button>
+                        </span>
+                    )}
+                </div>
+
                 {/* Patient List */}
                 <div className="flex-1 overflow-y-auto pr-2 space-y-1.5 custom-scrollbar">
                     {paginatedGroups.length === 0 ? (
@@ -418,7 +569,9 @@ const DatabaseFind = () => {
                         </div>
                     ) : (
                         paginatedGroups.map(([name, patientInvoices], index) => {
-                            const latest = patientInvoices[0];
+                            const latest = patientInvoices.reduce((best, inv) =>
+                              (new Date(inv.date).getTime() || 0) > (new Date(best.date).getTime() || 0) ? inv : best
+                            , patientInvoices[0]);
                             const colorTheme = COLORS[index % COLORS.length];
                             const totalPaid = patientInvoices.reduce((sum, inv) => sum + (inv.total || 0), 0);
                             const isSelected = selectedPatient && selectedPatient[0]?.patient.id === latest.patient.id;
@@ -426,8 +579,10 @@ const DatabaseFind = () => {
                             return (
                                 <button
                                     key={name}
+                                    type="button"
+                                    aria-current={isSelected ? 'true' : undefined}
                                     onClick={() => setSelectedPatient(patientInvoices)}
-                                    className={`w-full text-left flex items-center gap-3 p-3 rounded-xl transition-all border ${
+                                    className={`w-full text-left flex items-center gap-3 p-3 rounded-xl transition-all border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                         isSelected 
                                             ? 'bg-white border-indigo-200 shadow-md ring-1 ring-indigo-50' 
                                             : 'bg-white/50 border-transparent hover:bg-white hover:border-slate-200 hover:shadow-xs'
@@ -443,7 +598,7 @@ const DatabaseFind = () => {
                                         </div>
                                         <div className="flex justify-between items-center text-xs">
                                             <div className="text-slate-500 truncate">
-                                                Last visit: {new Date(latest.date).toLocaleDateString()}
+                                                Last visit: {formatDateDDMMYYYY(latest.date)}
                                             </div>
                                             <span className="font-semibold text-slate-600 pl-2">₹{totalPaid}</span>
                                         </div>
@@ -463,7 +618,7 @@ const DatabaseFind = () => {
             </div>
 
             {/* Main Canvas: Detail View */}
-            <div className="flex-1 flex flex-col h-[calc(100vh-160px)]">
+            <div className="flex-1 flex flex-col h-[calc(100vh-120px)]">
                 <PatientDetailPane invoices={selectedPatient} onPrintInvoice={handlePrintInvoice} />
             </div>
             

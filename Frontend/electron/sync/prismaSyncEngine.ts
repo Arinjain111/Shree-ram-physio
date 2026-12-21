@@ -901,12 +901,17 @@ export class PrismaSyncEngine {
       }
 
       const invoiceWriteOps: any[] = [];
+      const updatingCloudIds = new Set((updates.invoices || []).map((i: any) => i.id));
       const claimedNumbers = new Map<string, number>(); // invoiceNumber -> cloudId
       for (const inv of allLocalInvoices) {
-        if (inv.invoiceNumber && inv.cloudId) {
+        if (inv.invoiceNumber && inv.cloudId && !updatingCloudIds.has(inv.cloudId)) {
           claimedNumbers.set(inv.invoiceNumber, inv.cloudId);
         }
       }
+
+      // Track local rows whose invoiceNumber is changing so we can clear transient SQLite collisions first
+      const tempClearOps: any[] = [];
+      const pendingTargets = new Map<string, number>();
 
       for (const cloudInvoice of updates.invoices || []) {
         const localPatient = patientByCloudId.get(cloudInvoice.patientId);
@@ -923,7 +928,7 @@ export class PrismaSyncEngine {
         const ownerCloudId = claimedNumbers.get(targetInvoiceNumber);
         if (ownerCloudId !== undefined && ownerCloudId !== cloudInvoice.id) {
           targetInvoiceNumber = `${cloudInvoice.invoiceNumber}-${cloudInvoice.id}`;
-          logger.warn('sync', 'Duplicate invoiceNumber across cloud patients; disambiguating locally', {
+          logger.debug('sync', 'Duplicate invoiceNumber across cloud patients; disambiguating locally', {
             originalNumber: cloudInvoice.invoiceNumber,
             localNumber: targetInvoiceNumber,
             cloudId: cloudInvoice.id,
@@ -931,6 +936,17 @@ export class PrismaSyncEngine {
           });
         }
         claimedNumbers.set(targetInvoiceNumber, cloudInvoice.id);
+        pendingTargets.set(targetInvoiceNumber, cloudInvoice.id);
+
+        if (localInvoice && localInvoice.invoiceNumber !== targetInvoiceNumber) {
+          const holder = invoiceByNumber.get(targetInvoiceNumber);
+          if (holder && holder.id !== localInvoice.id) {
+            tempClearOps.push(this.prisma.invoice.update({
+              where: { id: holder.id },
+              data: { invoiceNumber: `__tmp_${holder.id}_${cloudInvoice.id}` }
+            }));
+          }
+        }
 
         const invoicePayload = {
           cloudId: cloudInvoice.id,
@@ -959,6 +975,9 @@ export class PrismaSyncEngine {
             data: { ...invoicePayload, invoiceNumber: targetInvoiceNumber }
           }));
         }
+      }
+      if (tempClearOps.length > 0) {
+        await executeInChunks(tempClearOps, 40);
       }
       await executeInChunks(invoiceWriteOps, 40);
 
